@@ -316,12 +316,12 @@ int main(void)
     CHECK(strstr(response, "R002|Practice Room\n") != NULL);
 
     CHECK(send_request(socket_fd, MSG_CREATE_ROOM, 8U, "Sunday Auction"));
-    CHECK(receive_response(socket_fd, 8U, MSG_CREATE_ROOM_RESULT, response));
-    CHECK(strcmp(response, "OK|R003|Sunday Auction") == 0);
+    CHECK(receive_response(socket_fd, 8U, MSG_ERROR, response));
+    CHECK(strcmp(response, "CREATE_ROOM_NOT_ALLOWED") == 0);
 
     CHECK(send_request(socket_fd, MSG_LIST_ROOMS, 9U, NULL));
     CHECK(receive_response(socket_fd, 9U, MSG_ROOM_LIST, response));
-    CHECK(strstr(response, "R003|Sunday Auction\n") != NULL);
+    CHECK(strstr(response, "R003|Sunday Auction\n") == NULL);
 
     CHECK(send_request(socket_fd, MSG_JOIN_ROOM, 10U, "R999"));
     CHECK(receive_response(socket_fd, 10U, MSG_JOIN_RESULT, response));

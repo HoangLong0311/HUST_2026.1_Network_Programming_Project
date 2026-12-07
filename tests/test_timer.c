@@ -20,6 +20,8 @@ static void test_deadline_and_one_time_expiry(void)
     assert(auction_room_remaining_ms(room, 1000U) == 5000U);
     assert(auction_room_remaining_ms(room, 5999U) == 1U);
     assert(!auction_room_expire(room, 5999U));
+    assert(!room->warning_30_sent);
+    assert(!room->warning_10_sent);
     assert(auction_place_bid(room, "P001", 100000, &minimum) == AUCTION_BID_OK);
     assert(auction_room_remaining_ms(room, 6000U) == 0U);
     assert(auction_room_expire(room, 6000U));

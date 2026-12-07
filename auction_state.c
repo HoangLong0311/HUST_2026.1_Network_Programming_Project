@@ -428,8 +428,8 @@ bool auction_room_timer_start(struct auction_room *room, uint64_t now_ms,
         return false;
     }
     room->deadline_ms = now_ms + duration_ms;
-    room->next_update_ms = now_ms;
-    room->warning_sent = false;
+    room->warning_30_sent = false;
+    room->warning_10_sent = false;
     room->timer_active = true;
     return true;
 }
