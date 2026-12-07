@@ -9,3 +9,5 @@
 /tests/test_timer
 /tests/test_server_timer
 /tests/test_logger
+/tests/test_connection_io
+__pycache__/

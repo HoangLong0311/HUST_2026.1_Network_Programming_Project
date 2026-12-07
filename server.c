@@ -1,5 +1,6 @@
 #include "auction_state.h"
 #include "auction.h"
+#include "connection_io.h"
 #include "logger.h"
 #include "protocol.h"
 
@@ -10,39 +11,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_CLIENTS 64U
-#define INPUT_BUFFER_SIZE (PROTOCOL_HEADER_SIZE + PROTOCOL_MAX_PAYLOAD) * 2U
-#define OUTPUT_BUFFER_SIZE (PROTOCOL_HEADER_SIZE + PROTOCOL_MAX_PAYLOAD) * 8U
-#define OUTPUT_STALL_TIMEOUT_MS UINT64_C(15000)
-#define INPUT_STALL_TIMEOUT_MS UINT64_C(15000)
-#define AUTH_TIMEOUT_MS UINT64_C(30000)
-
-struct client_connection {
-    int socket_fd;
-    size_t input_length;
-    uint64_t input_started_ms;
-    uint64_t connected_ms;
-    uint8_t input[INPUT_BUFFER_SIZE];
-    size_t output_length;
-    size_t output_offset;
-    uint64_t output_progress_ms;
-    uint8_t output[OUTPUT_BUFFER_SIZE];
-    int output_failed;
-    int input_closed;
-    struct participant *participant;
-};
-
 static struct logger server_logger;
 static struct client_connection *active_clients;
-static size_t *active_client_count;
 static uint64_t auction_duration_ms = AUCTION_DEFAULT_DURATION_MS;
+static volatile sig_atomic_t shutdown_requested;
+
+static void request_shutdown(int signal_number)
+{
+    (void)signal_number;
+    shutdown_requested = 1;
+}
 
 static int monotonic_ms(uint64_t *value)
 {
@@ -63,9 +47,9 @@ static int send_payload(int socket_fd, uint8_t type, uint32_t request_id,
 {
     struct message_header header;
     struct client_connection *client = NULL;
-    uint8_t encoded[PROTOCOL_HEADER_SIZE];
     size_t index;
-    size_t pending;
+    uint64_t now;
+    int result;
 
     if (payload_length > PROTOCOL_MAX_PAYLOAD) {
         return PROTOCOL_ERROR;
@@ -76,40 +60,21 @@ static int send_payload(int socket_fd, uint8_t type, uint32_t request_id,
     header.request_id = request_id;
     header.payload_length = (uint32_t)payload_length;
     header.reserved = 0;
-    if (encode_header(&header, encoded) != PROTOCOL_OK ||
-        (payload_length != 0U && payload == NULL)) {
-        return PROTOCOL_ERROR;
-    }
-    for (index = 0; index < *active_client_count; index++) {
+    for (index = 0; index < MAX_CLIENTS; index++) {
         if (active_clients[index].socket_fd == socket_fd) {
             client = &active_clients[index];
             break;
         }
     }
-    if (client == NULL || client->output_failed) {
+    if (client == NULL || monotonic_ms(&now) != 0) {
         return PROTOCOL_ERROR;
     }
-    pending = client->output_length - client->output_offset;
-    if (PROTOCOL_HEADER_SIZE + payload_length > sizeof(client->output) - pending) {
-        client->output_failed = 1;
-        logger_event(&server_logger, "WARN", "client output queue full");
+    result = connection_queue(client, &header, payload, now);
+    if (result != CONNECTION_OK) {
+        if (result == CONNECTION_QUEUE_FULL) {
+            logger_event(&server_logger, "WARN", "client output queue full");
+        }
         return PROTOCOL_ERROR;
-    }
-    /* Track when a newly non-empty queue began waiting for socket progress. */
-    if (pending == 0U && monotonic_ms(&client->output_progress_ms) != 0) {
-        client->output_failed = 1;
-        return PROTOCOL_ERROR;
-    }
-    if (client->output_offset != 0U) {
-        memmove(client->output, client->output + client->output_offset, pending);
-        client->output_offset = 0;
-        client->output_length = pending;
-    }
-    memcpy(client->output + client->output_length, encoded, sizeof(encoded));
-    client->output_length += sizeof(encoded);
-    if (payload_length != 0U) {
-        memcpy(client->output + client->output_length, payload, payload_length);
-        client->output_length += payload_length;
     }
     logger_message(&server_logger, "SEND", &header, payload);
     return PROTOCOL_OK;
@@ -794,7 +759,7 @@ static void broadcast_bid_update(struct auction_room *room,
         struct client_connection *client = &clients[index];
 
         if (client->socket_fd < 0 || client->participant == NULL ||
-            !client->participant->connected ||
+            !client->participant->connected || client->input_closed ||
             strcmp(client->participant->current_room_id, room->id) != 0 ||
             !participant_in_room(room, client->participant->id)) {
             continue;
@@ -980,12 +945,6 @@ static int handle_place_bid(int socket_fd, const struct message *message,
     return PROTOCOL_OK;
 }
 
-static int handle_place_bid(int socket_fd, const struct message *message,
-                            struct auction_state *state,
-                            struct participant *participant,
-                            struct client_connection *clients,
-                            size_t client_count);
-
 static int process_message(struct client_connection *client,
                            const struct message *message,
                            struct auction_state *state,
@@ -1139,121 +1098,70 @@ static int process_message(struct client_connection *client,
     return response_result;
 }
 
-static int process_input(struct client_connection *client,
-                         struct auction_state *state,
-                         struct client_connection *clients,
-                         size_t client_count)
-{
-    while (client->input_length >= PROTOCOL_HEADER_SIZE) {
-        struct message message = {0};
-        struct message_header header;
-        size_t frame_length;
+struct request_context {
+    struct auction_state *state;
+    struct client_connection *clients;
+};
 
-        if (decode_header(client->input, &header) != PROTOCOL_OK) {
-            logger_event(&server_logger, "ERROR",
-                         "invalid frame header; closing client");
-            return -1;
-        }
-        frame_length = PROTOCOL_HEADER_SIZE + header.payload_length;
-        if (client->input_length < frame_length) {
-            return 0;
-        }
-        message.header = header;
-        if (header.payload_length > 0) {
-            memcpy(message.payload, client->input + PROTOCOL_HEADER_SIZE,
-                   header.payload_length);
-        }
-        client->input_length -= frame_length;
-        if (client->input_length > 0) {
-            memmove(client->input, client->input + frame_length,
-                    client->input_length);
-        }
-        if (process_message(client, &message, state,
-                            clients, client_count) != PROTOCOL_OK) {
-            return -1;
-        }
-    }
-    return 0;
+static int dispatch_message(struct client_connection *client,
+                             const struct message *message, void *context)
+{
+    struct request_context *request = context;
+    return process_message(client, message, request->state, request->clients,
+                            MAX_CLIENTS);
 }
 
-static int read_client(struct client_connection *client,
-                        struct auction_state *state,
-                        struct client_connection *clients,
-                        size_t client_count)
+static void log_io_error(int result)
 {
-    unsigned int reads = 0;
-    while (reads++ < 16U) {
-        ssize_t received;
-
-        if (client->input_length == sizeof(client->input)) {
-            logger_event(&server_logger, "ERROR",
-                         "client input buffer exhausted");
-            return -1;
-        }
-        received = recv(client->socket_fd,
-                        client->input + client->input_length,
-                        sizeof(client->input) - client->input_length,
-                        MSG_DONTWAIT);
-        if (received > 0) {
-            int was_empty = client->input_length == 0U;
-
-            client->input_length += (size_t)received;
-            if (was_empty && monotonic_ms(&client->input_started_ms) != 0) {
-                return -1;
-            }
-            if (process_input(client, state, clients, client_count) != 0) {
-                return -1;
-            }
-            if (client->input_length == 0U) {
-                client->input_started_ms = 0U;
-            }
-            continue;
-        }
-        if (received == 0) {
-            if (client->input_length != 0) {
-                logger_event(&server_logger, "ERROR",
-                             "client disconnected during frame");
-                return -1;
-            }
-            return 1;
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            return 0;
-        }
-        logger_event(&server_logger, "ERROR", "client recv failed");
-        return -1;
+    const char *event;
+    switch (result) {
+    case CONNECTION_INVALID_FRAME:
+        event = "invalid frame header; closing client";
+        break;
+    case CONNECTION_TRUNCATED_FRAME:
+        event = "client disconnected during frame";
+        break;
+    case CONNECTION_HANDLER_ERROR:
+        event = "request handler or output queue failed; closing client";
+        break;
+    default:
+        event = "client socket I/O failed; closing client";
+        break;
     }
-    return 0;
+    logger_event(&server_logger, "ERROR", event);
 }
 
-static int write_client(struct client_connection *client)
+static int shorten_deadline_wait(int wait_ms, uint64_t now,
+                                 uint64_t deadline)
 {
-    while (client->output_offset < client->output_length) {
-        ssize_t sent = send(client->socket_fd,
-                            client->output + client->output_offset,
-                            client->output_length - client->output_offset,
-                            MSG_DONTWAIT);
-        if (sent > 0) {
-            client->output_offset += (size_t)sent;
-            if (client->output_offset < client->output_length &&
-                monotonic_ms(&client->output_progress_ms) != 0) {
-                return -1;
+    uint64_t remaining = now >= deadline ? 0U : deadline - now;
+    return remaining < (uint64_t)wait_ms ? (int)remaining : wait_ms;
+}
+
+static int next_poll_wait(const struct auction_state *state,
+                          const struct client_connection *clients, uint64_t now)
+{
+    size_t index;
+    int wait_ms = 250;
+
+    for (index = 0; index < state->room_count; index++) {
+        const struct auction_room *room = &state->rooms[index];
+        if (room->timer_active) {
+            wait_ms = shorten_deadline_wait(wait_ms, now, room->deadline_ms);
+            wait_ms = shorten_deadline_wait(wait_ms, now, room->next_update_ms);
+            if (!room->warning_sent) {
+                uint64_t warning_at = room->deadline_ms >= 10000U
+                                          ? room->deadline_ms - 10000U : 0U;
+                wait_ms = shorten_deadline_wait(wait_ms, now, warning_at);
             }
-        } else if (sent < 0 && errno == EINTR) {
-            continue;
-        } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            return 0;
-        } else {
-            return -1;
         }
     }
-    client->output_offset = 0;
-    client->output_progress_ms = 0;
-    client->output_length = 0;
-    return 0;
+    for (index = 0; index < MAX_CLIENTS; index++) {
+        if (clients[index].socket_fd >= 0) {
+            wait_ms = connection_wait_ms(&clients[index], now, wait_ms);
+        }
+    }
+    return wait_ms;
 }
 
 static void close_client(struct client_connection *client)
@@ -1325,11 +1233,16 @@ int main(int argc, char *argv[])
     int server_fd;
     int option = 1;
     struct pollfd poll_fds[MAX_CLIENTS + 1U];
-    struct client_connection clients[MAX_CLIENTS] = {0};
+    static struct client_connection clients[MAX_CLIENTS];
     size_t client_count = 0;
+    size_t first_client = 0;
+    size_t slot;
+    int exit_status = EXIT_SUCCESS;
     uint16_t server_port = SERVER_PORT;
     struct auction_state state;
     struct sockaddr_in server_address;
+    struct sigaction stop_action = {0};
+    struct request_context request = {&state, clients};
 
     if (argc > 3 || (argc >= 2 && parse_port(argv[1], &server_port) != 0) ||
         (argc == 3 && parse_duration(argv[2], &auction_duration_ms) != 0)) {
@@ -1342,9 +1255,19 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
     signal(SIGPIPE, SIG_IGN);
+    stop_action.sa_handler = request_shutdown;
+    sigemptyset(&stop_action.sa_mask);
+    if (sigaction(SIGINT, &stop_action, NULL) < 0 ||
+        sigaction(SIGTERM, &stop_action, NULL) < 0) {
+        perror("sigaction");
+        logger_close(&server_logger);
+        return EXIT_FAILURE;
+    }
     auction_state_init(&state);
     active_clients = clients;
-    active_client_count = &client_count;
+    for (slot = 0; slot < MAX_CLIENTS; slot++) {
+        connection_init(&clients[slot], -1, 0U);
+    }
 
     server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) {
@@ -1359,7 +1282,7 @@ int main(int argc, char *argv[])
         logger_close(&server_logger);
         return EXIT_FAILURE;
     }
-    if (fcntl(server_fd, F_SETFL, O_NONBLOCK) < 0) {
+    if (connection_set_nonblocking(server_fd) < 0) {
         perror("fcntl");
         close(server_fd);
         logger_close(&server_logger);
@@ -1372,7 +1295,7 @@ int main(int argc, char *argv[])
     server_address.sin_port = htons(server_port);
     if (bind(server_fd, (struct sockaddr *)&server_address,
              sizeof(server_address)) < 0 ||
-        listen(server_fd, 5) < 0) {
+        listen(server_fd, (int)MAX_CLIENTS) < 0) {
         perror("bind/listen");
         close(server_fd);
         logger_close(&server_logger);
@@ -1413,90 +1336,121 @@ int main(int argc, char *argv[])
     }
     printf("Server dang lang nghe tai port %u...\n", (unsigned int)server_port);
     fflush(stdout);
-    for (;;) {
+    while (!shutdown_requested) {
         size_t index;
         int ready;
         uint64_t now;
 
         if (monotonic_ms(&now) != 0) {
             perror("clock_gettime");
+            exit_status = EXIT_FAILURE;
             break;
         }
-        process_timers(&state, now, clients, client_count);
+        process_timers(&state, now, clients, MAX_CLIENTS);
 
         poll_fds[0].fd = server_fd;
         poll_fds[0].events = POLLIN;
         poll_fds[0].revents = 0;
-        for (index = 0; index < client_count; index++) {
+        for (index = 0; index < MAX_CLIENTS; index++) {
             poll_fds[index + 1U].fd = clients[index].socket_fd;
-            poll_fds[index + 1U].events = clients[index].input_closed ? 0 : POLLIN;
-            if (clients[index].output_offset < clients[index].output_length) {
+            poll_fds[index + 1U].events =
+                clients[index].input_closed ||
+                connection_backpressured(&clients[index]) ? 0 : POLLIN;
+            if (connection_pending_output(&clients[index]) != 0U) {
                 poll_fds[index + 1U].events |= POLLOUT;
             }
             poll_fds[index + 1U].revents = 0;
         }
 
-        ready = poll(poll_fds, client_count + 1U, 250);
+        ready = poll(poll_fds, MAX_CLIENTS + 1U,
+                     next_poll_wait(&state, clients, now));
         if (ready < 0) {
             if (errno == EINTR) {
                 continue;
             }
             perror("poll");
+            exit_status = EXIT_FAILURE;
             break;
         }
 
-        for (index = client_count; index > 0; index--) {
-            size_t client_index = index - 1U;
+        if (poll_fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            logger_event(&server_logger, "ERROR", "listening socket failed");
+            exit_status = EXIT_FAILURE;
+            break;
+        }
+
+        /* Stable slots keep a pollfd attached to the same connection until the
+           end of this cycle. Rotate the first slot to avoid fixed priority. */
+        for (index = 0; index < MAX_CLIENTS; index++) {
+            size_t client_index = (first_client + index) % MAX_CLIENTS;
             struct client_connection *client = &clients[client_index];
             short events = poll_fds[client_index + 1U].revents;
-            int drop = client->output_failed || (events & (POLLERR | POLLNVAL));
+            unsigned int frames_left = IO_FRAMES_PER_TURN;
+            size_t write_bytes_left = IO_WRITE_BYTES_PER_TURN;
+            enum connection_timeout timeout;
+            int result = CONNECTION_OK;
+            int drop;
 
-            if (!drop && client->participant == NULL &&
-                now >= client->connected_ms &&
-                now - client->connected_ms >= AUTH_TIMEOUT_MS) {
-                logger_event(&server_logger, "WARN",
-                             "unauthenticated client timed out; closing");
+            if (client->socket_fd < 0) {
+                continue;
+            }
+            if (monotonic_ms(&now) != 0) {
+                exit_status = EXIT_FAILURE;
+                shutdown_requested = 1;
+                break;
+            }
+            drop = client->output_failed || (events & (POLLERR | POLLNVAL));
+            timeout = connection_timed_out(client, now);
+            if (!drop && timeout != CONNECTION_TIMEOUT_NONE) {
+                const char *event = timeout == CONNECTION_TIMEOUT_AUTH
+                                        ? "unauthenticated client timed out; closing"
+                                    : timeout == CONNECTION_TIMEOUT_INPUT
+                                        ? "incomplete client frame timed out; closing"
+                                        : "client output stalled; closing";
+                logger_event(&server_logger, "WARN", event);
                 drop = 1;
             }
-            if (!drop && client->input_length != 0U &&
-                now >= client->input_started_ms &&
-                now - client->input_started_ms >= INPUT_STALL_TIMEOUT_MS) {
-                logger_event(&server_logger, "WARN",
-                             "incomplete client frame timed out; closing");
-                drop = 1;
+            if (!drop && (events & (POLLOUT | POLLHUP))) {
+                result = connection_write(client, &write_bytes_left, now);
+                drop = result < 0;
             }
-
-            if (!drop && client->output_offset < client->output_length &&
-                monotonic_ms(&now) == 0 && now >= client->output_progress_ms &&
-                now - client->output_progress_ms >= OUTPUT_STALL_TIMEOUT_MS) {
-                logger_event(&server_logger, "WARN", "client output stalled; closing");
-                drop = 1;
+            if (!drop && !client->input_closed) {
+                result = connection_process_input(client, &frames_left, now,
+                                                    dispatch_message, &request);
+                drop = result < 0;
             }
-
-            if (!drop && !client->input_closed && (events & (POLLIN | POLLHUP))) {
-                int result = read_client(client, &state, clients, client_count);
-                if (result < 0) {
-                    drop = 1;
-                } else if (result > 0) {
+            if (!drop && !client->input_closed &&
+                (events & (POLLIN | POLLHUP))) {
+                result = connection_read(client, &frames_left, now,
+                                          dispatch_message, &request);
+                if (result == CONNECTION_EOF) {
                     client->input_closed = 1;
                 }
+                drop = result < 0;
             }
-            if (!drop && client->output_offset < client->output_length &&
-                (events & (POLLOUT | POLLHUP))) {
-                drop = write_client(client) != 0;
+            if (!drop && connection_pending_output(client) != 0U) {
+                if (monotonic_ms(&now) != 0) {
+                    result = CONNECTION_ERROR;
+                } else {
+                    result = connection_write(client, &write_bytes_left, now);
+                }
+                drop = result < 0;
             }
             if (client->output_failed ||
-                (client->input_closed && client->output_offset == client->output_length)) {
+                (client->input_closed && connection_pending_output(client) == 0U)) {
                 drop = 1;
             }
             if (drop) {
+                if (result < 0) {
+                    log_io_error(result);
+                }
                 close_client(client);
-                clients[client_index] = clients[client_count - 1U];
                 client_count--;
             }
         }
+        first_client = (first_client + 1U) % MAX_CLIENTS;
 
-        if (poll_fds[0].revents & POLLIN) {
+        if (!shutdown_requested && (poll_fds[0].revents & POLLIN)) {
             unsigned int accepted;
             /* Bound the work per cycle so a connection flood cannot starve timers. */
             for (accepted = 0; accepted < 16U; accepted++) {
@@ -1518,26 +1472,38 @@ int main(int argc, char *argv[])
                     close(client_fd);
                     continue;
                 }
-                memset(&clients[client_count], 0, sizeof(clients[client_count]));
-                clients[client_count].socket_fd = client_fd;
-                if (monotonic_ms(&clients[client_count].connected_ms) != 0) {
+                if (connection_set_nonblocking(client_fd) < 0 ||
+                    monotonic_ms(&now) != 0) {
+                    logger_event(&server_logger, "ERROR",
+                                 "cannot initialize accepted socket; closing");
                     close(client_fd);
                     continue;
                 }
+                for (slot = 0; slot < MAX_CLIENTS; slot++) {
+                    if (clients[slot].socket_fd < 0) {
+                        break;
+                    }
+                }
+                if (slot == MAX_CLIENTS) {
+                    logger_event(&server_logger, "ERROR",
+                                 "no free client slot; connection rejected");
+                    close(client_fd);
+                    continue;
+                }
+                connection_init(&clients[slot], client_fd, now);
                 client_count++;
-                printf("Client da ket noi (%zu/%u).\n", client_count,
-                       MAX_CLIENTS);
-                fflush(stdout);
+                logger_event(&server_logger, "INFO", "client socket accepted");
             }
         }
 
     }
 
-    while (client_count > 0) {
-        close_client(&clients[client_count - 1U]);
-        client_count--;
+    for (slot = 0; slot < MAX_CLIENTS; slot++) {
+        if (clients[slot].socket_fd >= 0) {
+            close_client(&clients[slot]);
+        }
     }
     close(server_fd);
     logger_close(&server_logger);
-    return EXIT_FAILURE;
+    return exit_status;
 }

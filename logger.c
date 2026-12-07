@@ -17,12 +17,22 @@ static const char *message_type_name(uint8_t type)
     case MSG_ROOM_LIST: return "ROOM_LIST";
     case MSG_CREATE_ROOM: return "CREATE_ROOM";
     case MSG_CREATE_ROOM_RESULT: return "CREATE_ROOM_RESULT";
+    case MSG_JOIN_ROOM: return "JOIN_ROOM";
+    case MSG_JOIN_RESULT: return "JOIN_RESULT";
+    case MSG_LEAVE_ROOM: return "LEAVE_ROOM";
+    case MSG_LEAVE_RESULT: return "LEAVE_RESULT";
+    case MSG_GET_ROOM_STATE: return "GET_ROOM_STATE";
+    case MSG_ROOM_STATE: return "ROOM_STATE";
     case MSG_PLACE_BID: return "PLACE_BID";
     case MSG_BID_RESULT: return "BID_RESULT";
     case MSG_BID_UPDATE: return "BID_UPDATE";
     case MSG_TIME_UPDATE: return "TIME_UPDATE";
     case MSG_TIME_WARNING: return "TIME_WARNING";
     case MSG_AUCTION_RESULT: return "AUCTION_RESULT";
+    case MSG_GET_SESSION_STATE: return "GET_SESSION_STATE";
+    case MSG_SESSION_STATE: return "SESSION_STATE";
+    case MSG_GET_AUCTION_STATE: return "GET_AUCTION_STATE";
+    case MSG_AUCTION_STATE: return "AUCTION_STATE";
     case MSG_ERROR: return "ERROR";
     default: return "UNKNOWN";
     }

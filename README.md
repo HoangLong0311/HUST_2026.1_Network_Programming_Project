@@ -1,14 +1,16 @@
-# Online Auction - G3 đến G8
+# Online Auction - G1 đến G9
 
 Đây là chương trình TCP socket bằng C trên Linux, biên dịch bằng GCC. Bản
 hiện tại mở rộng Protocol V1 với:
 
+- **G1–G2:** TCP socket và Protocol V1 có header 16 byte.
 - **G3:** participant, `CONNECT`, session token và `RECONNECT`.
 - **G4:** danh sách phòng đấu giá trong bộ nhớ và `CREATE_ROOM`.
 - **G5:** JOIN_ROOM, LEAVE_ROOM, membership hai chiều và room state.
 - **G6:** PLACE_BID, BID_RESULT, BID_UPDATE và bid history trong RAM.
 - **G7:** timer phiên đấu giá, cảnh báo thời gian và kết quả.
 - **G8:** kiểm thử framing TCP, timer, luồng đấu giá và xử lý lỗi.
+- **G9:** event loop `poll()` nonblocking, chia lượt công bằng và backpressure.
 
 Server dùng `poll()` để phục vụ nhiều client trong một tiến trình; request và
 timer được xử lý tuần tự trong event loop. Dữ liệu chưa được lưu lâu dài.
@@ -23,6 +25,8 @@ timer được xử lý tuần tự trong event loop. Dữ liệu chưa được
 - `auction.h`, `auction.c`: business logic đặt bid, giá tối thiểu, auction
   state và bid history.
 - `server.c`: socket server, xác thực request và điều phối state.
+- `connection_io.h`, `connection_io.c`: buffer từng kết nối, partial I/O,
+  giới hạn frame/byte mỗi lượt, backpressure và timeout.
 - `client.c`: client tương tác dòng lệnh, hỗ trợ connect/reconnect và các lệnh
   phòng.
 - `logger.h`, `logger.c`: log append-only cho message gửi/nhận và sự kiện lỗi.
@@ -31,11 +35,18 @@ timer được xử lý tuần tự trong event loop. Dữ liệu chưa được
 
 ## Biên dịch và kiểm thử
 
-Yêu cầu Linux hoặc WSL có `gcc` và `make`:
+Yêu cầu Linux hoặc WSL có `gcc`, `make` và `python3` để chạy test TCP G9.
+Executable server/client chỉ cần toolchain C, không phụ thuộc Python:
 
 ```bash
 make
 make test
+```
+
+Chạy riêng G9:
+
+```bash
+make test-g9
 ```
 
 Các target riêng:
@@ -51,6 +62,10 @@ participant, JOIN/LEAVE, đặt giá, đồng bộ session/auction, reconnect ta
 timer, kết quả và che token trong log. Test integration khởi chạy server trên
 port được hệ điều hành cấp và kết nối nhiều client thật; kết quả G7 gồm trường
 hợp có người thắng, `NO_BID`, bid sau hạn và reconnect sau khi kết thúc.
+Hai nhóm G9 bổ sung 8 kịch bản unit I/O và 7 kịch bản TCP: 64 client trong
+hai phòng, giới hạn kết nối, 4096 request pipeline, half-close, dữ liệu dở/hỏng,
+bid đồng thời, slow reader, reconnect và người dẫn đầu mất kết nối. Test Python
+dùng thư viện chuẩn, port tự cấp và thư mục runtime tạm cho từng server.
 
 ## Chạy chương trình
 
@@ -106,15 +121,8 @@ socket:
 ./client --reconnect P001 <session-token>
 ```
 
-Trong phiên đã kết nối, các lệnh được hỗ trợ:
-
-```text
-LIST_ROOMS
-CREATE_ROOM Sunday Auction
-exit
-```
-
-Hoặc dùng menu tương tác:
+Trong phiên đã kết nối, dùng menu số bên dưới. `9`, `0` hoặc `exit` để thoát;
+`LIST_ROOMS`, `CREATE_ROOM` là tên message protocol, không phải lệnh text của CLI:
 
 ```text
 ===== ONLINE AUCTION CLIENT =====
@@ -161,6 +169,8 @@ trình đang chạy. Toàn bộ payload của `CONNECT_RESULT`, `RECONNECT` và
 `RECONNECT_RESULT` được che thành `<REDACTED>`, kể cả payload sai định dạng.
 Lỗi gửi/nhận và
 frame không hợp lệ cũng được ghi với `level=ERROR`.
+Với server, dòng `direction=SEND` ghi nhận frame đã vào output queue; nó không
+phải xác nhận client đã nhận hoặc xử lý frame đó.
 
 `auction.log` là dữ liệu runtime, không phải source code; có thể xóa trước một
 lần chạy mới nếu muốn log riêng:
@@ -334,3 +344,32 @@ LF, và phải nằm trong giới hạn buffer được định nghĩa ở `auct
   xử lý partial/coalesced frame và cách ly client gửi header sai hoặc bị treo.
 - Ngoài build cảnh báo chuẩn, mã đã được kiểm tra bằng GCC `-fanalyzer` và toàn
   bộ test chạy với AddressSanitizer + UndefinedBehaviorSanitizer.
+
+## G9 - nhiều client đồng thời bằng poll()
+
+- Socket lắng nghe và socket nhận từ `accept()` đều được bật `O_NONBLOCK` và
+  `FD_CLOEXEC`; backlog là 64 thay vì 5. Không thay đổi message type hoặc payload
+  của G1–G8.
+- Bảng client có 64 slot ổn định; đóng socket chỉ giải phóng đúng slot, không
+  di chuyển connection đang được theo dõi bởi `pollfd`. Thứ tự phục vụ đầu tiên
+  xoay vòng giữa các slot.
+- Mỗi lượt một client xử lý tối đa 16 frame, gọi `recv()` tối đa 16 lần,
+  nhận tối đa 16448 byte và gửi tối đa 16448 byte. Sau đó nhường lượt cho
+  các client khác và timer.
+- Khi dữ liệu chờ gửi đạt 16448 byte, server tạm dừng đọc/xử lý thêm request
+  của client đó. Sau khi gửi bớt, request tiếp tục được xử lý theo thứ tự. Queue
+  vẫn có giới hạn cứng 32896 byte; notification làm đầy queue có thể khiến
+  slow client bị ngắt.
+- Frame đầy đủ còn trong input buffer được lên lịch xử lý ngay, không phải chờ
+  một `POLLIN` mới. Chỉ frame chưa đủ mới chịu timeout input 15 giây; mỗi frame
+  mới có mốc tính timeout riêng. Khi server tạm dừng đọc do hàng đợi gửi cao,
+  mốc timeout input được đặt lại khi đọc tiếp. Timeout gửi vẫn có hiệu lực.
+- Timeout `poll()` lấy mốc gần nhất giữa timer auction, lịch update/cảnh báo,
+  timeout kết nối và công việc đang nằm trong buffer; thời gian chờ tối đa là
+  250 ms. Đây không phải bảo đảm độ trễ thời gian thực cứng.
+- `shutdown(SHUT_WR)` từ client vẫn cho phép server gửi hết response đã chấp
+  nhận rồi đóng. SIGINT/SIGTERM đưa server qua đường dọn socket và logger.
+- Log kết nối chuyển sang logger thay vì liên tục ghi `stdout`, tránh làm
+  nghẽn event loop khi terminal/pipe stdout không được đọc.
+
+Chi tiết vấn đề, cách khắc phục và bằng chứng test: [báo cáo G9](docs/G9_REPORT.md).
