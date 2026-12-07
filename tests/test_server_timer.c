@@ -188,8 +188,8 @@ int main(void)
     CHECK(receive_type(alice, MSG_AUCTION_RESULT, 0U, "R001|A001|SOLD|P001|100000"));
     CHECK(receive_type(bob, MSG_AUCTION_RESULT, 0U, "R001|A001|SOLD|P001|100000"));
     CHECK(receive_type(carol, MSG_AUCTION_RESULT, 0U, "R002|A001|NO_BID"));
-    CHECK(observed[0].updates > 0U && observed[1].updates > 0U &&
-          observed[2].updates > 0U);
+    CHECK(observed[0].updates <= 1U && observed[1].updates <= 1U &&
+          observed[2].updates <= 1U);
     CHECK(observed[0].warnings > 0U && observed[1].warnings > 0U &&
           observed[2].warnings > 0U);
     CHECK(send_request(alice, MSG_PLACE_BID, 8U, "R001|A001|110000"));

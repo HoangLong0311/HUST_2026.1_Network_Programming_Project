@@ -362,11 +362,9 @@ int main(int argc, char *argv[])
 
     for (;;) {
         char command[ROOM_NAME_CAPACITY + 32U];
-        const char *room_name;
 
         printf("\n===== ONLINE AUCTION CLIENT =====\n");
         printf("1. List rooms\n");
-        printf("2. Create room\n");
         printf("3. Join room\n");
         printf("4. Leave room\n");
         printf("5. View room state\n");
@@ -398,22 +396,6 @@ int main(int argc, char *argv[])
             request_result = exchange_request(socket_fd, MSG_LIST_ROOMS,
                                               request_id, NULL, 0,
                                               MSG_ROOM_LIST, "ROOM_LIST");
-        } else if (strcmp(command, "2") == 0) {
-            char room_name_input[ROOM_NAME_CAPACITY];
-
-            printf("Room name: ");
-            fflush(stdout);
-            if (read_live_line(socket_fd, room_name_input, sizeof(room_name_input)) <= 0) break;
-            room_name = room_name_input;
-            if (!is_safe_text(room_name, ROOM_NAME_CAPACITY, 0)) {
-                printf("Ten phong khong hop le.\n");
-                continue;
-            }
-            request_result = exchange_request(socket_fd, MSG_CREATE_ROOM,
-                                              request_id, room_name,
-                                              strlen(room_name),
-                                              MSG_CREATE_ROOM_RESULT,
-                                              "CREATE_ROOM_RESULT");
         } else if (strcmp(command, "3") == 0) {
             char room_id[ROOM_ID_CAPACITY];
 

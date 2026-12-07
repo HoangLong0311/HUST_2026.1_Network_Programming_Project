@@ -4,7 +4,7 @@
 hiện tại mở rộng Protocol V1 với:
 
 - **G3:** participant, `CONNECT`, session token và `RECONNECT`.
-- **G4:** danh sách phòng đấu giá trong bộ nhớ và `CREATE_ROOM`.
+- **G4:** danh sách phòng đấu giá trong bộ nhớ; phòng được tạo bởi server.
 - **G5:** JOIN_ROOM, LEAVE_ROOM, membership hai chiều và room state.
 - **G6:** PLACE_BID, BID_RESULT, BID_UPDATE và bid history trong RAM.
 - **G7:** timer phiên đấu giá, cảnh báo thời gian và kết quả.
@@ -60,7 +60,9 @@ Terminal 1:
 ./server
 ```
 
-Server mặc định lắng nghe TCP port `8080`. Có thể truyền port khác để chạy
+Server mặc định lắng nghe TCP port `8080` và là nơi duy nhất tạo phòng mới.
+Client không có quyền tạo phòng; request `CREATE_ROOM` bị từ chối bằng
+`CREATE_ROOM_NOT_ALLOWED`. Có thể truyền port khác để chạy
 integration test độc lập:
 
 ```bash
@@ -80,8 +82,9 @@ lệ của G6, rồi thông báo kết quả cho các thành viên đang kết n
 bid, kết quả là `NO_BID`. Phòng đã kết thúc không nhận thêm bid hoặc thành viên
 mới; hiện chưa có lệnh mở lại phiên. Trạng thái chỉ tồn tại trong RAM.
 
-Server gửi `TIME_UPDATE` khoảng mỗi giây và cảnh báo khi còn không quá 10 giây.
-Thành viên vừa JOIN hoặc RECONNECT được gửi thời gian hiện tại; nếu phiên đã kết
+Server chỉ gửi cảnh báo khi còn 30 giây và 10 giây, không gửi cập nhật thời gian
+mỗi giây. Thành viên vừa JOIN hoặc RECONNECT được gửi snapshot thời gian hiện tại;
+nếu phiên đã kết
 thúc, participant reconnect vào membership cũ được gửi lại kết quả. Sau CONNECT
 hoặc RECONNECT, client gọi `GET_SESSION_STATE`; nếu đang ở phòng, client gọi tiếp
 `GET_AUCTION_STATE` để khôi phục phòng, giá, người dẫn đầu, trạng thái và thời
@@ -110,7 +113,6 @@ Trong phiên đã kết nối, các lệnh được hỗ trợ:
 
 ```text
 LIST_ROOMS
-CREATE_ROOM Sunday Auction
 exit
 ```
 
@@ -119,7 +121,6 @@ Hoặc dùng menu tương tác:
 ```text
 ===== ONLINE AUCTION CLIENT =====
 1. List rooms
-2. Create room
 3. Join room
 4. Leave room
 5. View room state
@@ -201,8 +202,8 @@ không đáng tin cậy.
 | `RECONNECT_RESULT` | `0x04` | — | `OK|<participant-id>|<token>` |
 | `LIST_ROOMS` | `0x05` | Rỗng | `ROOM_LIST` |
 | `ROOM_LIST` | `0x06` | — | Mỗi dòng `<room-id>|<room-name>` |
-| `CREATE_ROOM` | `0x07` | Tên phòng | `CREATE_ROOM_RESULT` |
-| `CREATE_ROOM_RESULT` | `0x08` | — | `OK|<room-id>|<room-name>` |
+| `CREATE_ROOM` | `0x07` | Tên phòng | `MSG_ERROR: CREATE_ROOM_NOT_ALLOWED` |
+| `CREATE_ROOM_RESULT` | `0x08` | — | Chỉ giữ mã protocol cũ; server không tạo phòng theo request client |
 | `JOIN_ROOM` | `0x09` | `<room-id>` | `JOIN_RESULT` |
 | `JOIN_RESULT` | `0x0A` | — | `OK|<room-id>` hoặc `FAIL|<reason>` |
 | `LEAVE_ROOM` | `0x0B` | `<room-id>` | `LEAVE_RESULT` |
@@ -216,17 +217,18 @@ không đáng tin cậy.
 | `SESSION_STATE` | `0x19` | — | `OK\|<room-id>`; `<room-id>` là `-1` nếu chưa JOIN |
 | `GET_AUCTION_STATE` | `0x1A` | `<room-id>` | `AUCTION_STATE`; chỉ member của phòng |
 | `AUCTION_STATE` | `0x1B` | — | `<room-id>\|<auction-id>\|<status>\|<price>\|<leader>\|<remaining-ms>\|<starting-price>\|<min-increment>\|<bid-count>` |
-| `TIME_UPDATE` | `0x10` | — | `<room-id>\|<auction-id>\|<remaining-ms>`; push `request_id=0` |
-| `TIME_WARNING` | `0x11` | — | `<room-id>\|<auction-id>\|<seconds>`; push `request_id=0` |
+| `TIME_UPDATE` | `0x10` | — | Snapshot `<room-id>\|<auction-id>\|<remaining-ms>` cho JOIN/RECONNECT; push `request_id=0` |
+| `TIME_WARNING` | `0x11` | — | Cảnh báo tại mốc 30 giây hoặc 10 giây; push `request_id=0` |
 | `AUCTION_RESULT` | `0x13` | — | `<room-id>\|<auction-id>\|SOLD\|<winner-id>\|<price>` hoặc `<room-id>\|<auction-id>\|NO_BID`; push `request_id=0` |
 | `ERROR` | `0x14` | — | Mã lỗi dạng text |
 
 Mọi response ứng với request đều echo đúng `request_id`; thông báo server chủ
 động gửi dùng `request_id = 0`.
 
-0x07/0x08 đã được giữ cho G4 `CREATE_ROOM/CREATE_ROOM_RESULT`. Vì vậy G5 dùng
-0x0D/0x0E mới cho `GET_ROOM_STATE/ROOM_STATE`, không làm thay đổi semantic G4
-và không dùng lại mã hiện có. JOIN/LEAVE dùng đúng 0x09–0x0C. G6 dùng mã mới
+0x07/0x08 được giữ để tương thích protocol; client gửi 0x07 sẽ nhận lỗi
+`CREATE_ROOM_NOT_ALLOWED`. Vì vậy G5 dùng 0x0D/0x0E mới cho
+`GET_ROOM_STATE/ROOM_STATE`, không dùng lại mã hiện có. JOIN/LEAVE dùng đúng
+0x09–0x0C. G6 dùng mã mới
 0x15/0x16/0x17 để tránh xung đột 0x0D/0x0E của room-state. Các message đồng bộ
 0x18–0x1B là phần mở rộng tương thích ngược; mã cũ không bị đổi.
 
@@ -321,8 +323,9 @@ LF, và phải nằm trong giới hạn buffer được định nghĩa ở `auct
 
 - Mỗi room có deadline monotonic độc lập; hết hạn được kiểm tra trong event loop
   và ngay trước khi xử lý bid, nên bid đến sau deadline luôn bị từ chối.
-- Server push `TIME_UPDATE`, gửi một `TIME_WARNING` khi còn tối đa 10 giây và
-  chỉ phát một `AUCTION_RESULT` (`SOLD` hoặc `NO_BID`).
+- Server không push `TIME_UPDATE` theo chu kỳ; chỉ gửi snapshot khi JOIN/RECONNECT.
+- Server gửi tối đa một `TIME_WARNING` tại mốc 30 giây và một tại mốc 10 giây,
+  rồi phát một `AUCTION_RESULT` (`SOLD` hoặc `NO_BID`).
 - Room đã `ENDED` giữ nguyên kết quả trong RAM; member reconnect được phát lại
   kết quả và có thể lấy snapshot với thời gian còn lại bằng `0`.
 

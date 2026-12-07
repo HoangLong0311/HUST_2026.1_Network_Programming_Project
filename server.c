@@ -442,58 +442,6 @@ static int handle_reconnect(int socket_fd, const struct message *message,
     }
 }
 
-static int handle_create_room(int socket_fd, const struct message *message,
-                              struct auction_state *state,
-                              const struct participant *current_participant)
-{
-    char name[ROOM_NAME_CAPACITY];
-    char payload[PROTOCOL_MAX_PAYLOAD];
-    struct auction_room *room;
-    enum state_result result;
-    int written;
-    uint64_t now;
-
-    if (current_participant == NULL) {
-        return send_error(socket_fd, message->header.request_id,
-                          "NOT_CONNECTED");
-    }
-    if (payload_to_text(message, name, sizeof(name), 0, 0) != 0) {
-        return send_error(socket_fd, message->header.request_id,
-                          "INVALID_ROOM_NAME");
-    }
-
-    if (monotonic_ms(&now) != 0 || now > UINT64_MAX - auction_duration_ms) {
-        return send_error(socket_fd, message->header.request_id,
-                          "INTERNAL_ERROR");
-    }
-
-    result = auction_room_create(state, current_participant, name, &room);
-    if (result == STATE_CAPACITY_REACHED) {
-        return send_error(socket_fd, message->header.request_id,
-                          "ROOM_LIMIT_REACHED");
-    }
-    if (result == STATE_DUPLICATE_NAME) {
-        return send_error(socket_fd, message->header.request_id,
-                          "ROOM_NAME_EXISTS");
-    }
-    if (result != STATE_OK) {
-        return send_error(socket_fd, message->header.request_id,
-                          "INVALID_ROOM_NAME");
-    }
-
-    if (!auction_room_timer_start(room, now, auction_duration_ms)) {
-        return PROTOCOL_ERROR;
-    }
-
-    written = snprintf(payload, sizeof(payload), "OK|%s|%s", room->id,
-                       room->name);
-    if (written < 0 || (size_t)written >= sizeof(payload)) {
-        return PROTOCOL_ERROR;
-    }
-    return send_text(socket_fd, MSG_CREATE_ROOM_RESULT,
-                     message->header.request_id, payload);
-}
-
 static int handle_join_room(int socket_fd, const struct message *message,
                             struct auction_state *state,
                             struct participant *current_participant)
@@ -714,17 +662,18 @@ static void process_room_timer(struct auction_room *room, uint64_t now,
         return;
     }
     remaining = auction_room_remaining_ms(room, now);
-    if (now >= room->next_update_ms) {
+    if (!room->warning_30_sent && remaining <= 30000U) {
         (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
-                       room->id, room->auction_id, remaining);
-        broadcast_room_event(room, MSG_TIME_UPDATE, payload, clients, client_count);
-        room->next_update_ms = now > UINT64_MAX - 1000U ? UINT64_MAX : now + 1000U;
+                       room->id, room->auction_id,
+                       (remaining + 999U) / 1000U);
+        broadcast_room_event(room, MSG_TIME_WARNING, payload, clients, client_count);
+        room->warning_30_sent = true;
     }
-    if (!room->warning_sent && remaining <= 10000U) {
+    if (!room->warning_10_sent && remaining <= 10000U) {
         (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
                        room->id, room->auction_id, (remaining + 999U) / 1000U);
         broadcast_room_event(room, MSG_TIME_WARNING, payload, clients, client_count);
-        room->warning_sent = true;
+        room->warning_10_sent = true;
     }
 }
 
@@ -765,7 +714,7 @@ static void send_timer_snapshot(struct client_connection *client,
         (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
                        room->id, room->auction_id, remaining);
         (void)send_text(client->socket_fd, MSG_TIME_UPDATE, 0, payload);
-        if (remaining <= 10000U) {
+        if (remaining <= 30000U) {
             (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
                            room->id, room->auction_id, (remaining + 999U) / 1000U);
             (void)send_text(client->socket_fd, MSG_TIME_WARNING, 0, payload);
@@ -1029,8 +978,9 @@ static int process_message(struct client_connection *client,
         }
         break;
     case MSG_CREATE_ROOM:
-        response_result = handle_create_room(client->socket_fd, message, state,
-                                             client->participant);
+        response_result = send_error(client->socket_fd,
+                                     message->header.request_id,
+                                     "CREATE_ROOM_NOT_ALLOWED");
         break;
     case MSG_JOIN_ROOM:
         response_result = handle_join_room(client->socket_fd, message, state,

@@ -16,7 +16,7 @@
 #define MAX_BID_HISTORY 128U
 #define AUCTION_MIN_DURATION_MS UINT64_C(1000)
 #define AUCTION_MAX_DURATION_MS UINT64_C(3600000)
-#define AUCTION_DEFAULT_DURATION_MS UINT64_C(60000)
+#define AUCTION_DEFAULT_DURATION_MS UINT64_C(180000)
 
 #define PARTICIPANT_ID_CAPACITY 8U
 #define SESSION_TOKEN_CAPACITY 33U
@@ -40,9 +40,9 @@ struct auction_room {
     size_t participant_count;
     bool ended;
     bool timer_active;
-    bool warning_sent;
+    bool warning_30_sent;
+    bool warning_10_sent;
     uint64_t deadline_ms;
-    uint64_t next_update_ms;
     char auction_id[AUCTION_ID_CAPACITY];
     enum auction_status {
         AUCTION_WAITING = 0,
