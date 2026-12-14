@@ -25,7 +25,7 @@ struct observed_events {
     unsigned warnings;
     unsigned results;
 };
-static struct observed_events observed[3];
+static struct observed_events observed[4];
 static char last_response[PROTOCOL_MAX_PAYLOAD + 1U];
 
 static int record_event(int fd, const struct message *msg, const char *payload)
@@ -35,7 +35,7 @@ static int record_event(int fd, const struct message *msg, const char *payload)
         msg->header.type != MSG_TIME_WARNING &&
         msg->header.type != MSG_AUCTION_RESULT) return 1;
     if (msg->header.request_id != 0U) return 0;
-    for (i = 0; i < 3U; i++) {
+    for (i = 0; i < sizeof(observed) / sizeof(observed[0]); i++) {
         if (observed[i].fd == fd) {
             size_t len = strlen(observed[i].room);
             if (strncmp(payload, observed[i].room, len) != 0 ||
@@ -61,7 +61,7 @@ static pid_t start_server(int *output_fd)
         close(output_pipe[0]);
         if (dup2(output_pipe[1], STDOUT_FILENO) < 0) _exit(127);
         close(output_pipe[1]);
-        execl("./server", "./server", "0", "5000", (char *)NULL);
+        execl("./server", "./server", "0", "5000", "2000", (char *)NULL);
         _exit(127);
     }
     close(output_pipe[1]);
@@ -144,8 +144,10 @@ static int join_room(int fd, uint32_t id, const char *room)
 int main(void)
 {
     int output = -1, alice = -1, bob = -1, carol = -1, rogue = -1;
+    int dave = -1, eve = -1;
     int status = EXIT_FAILURE, port;
     char reconnect_payload[128];
+    char carol_reconnect[128];
     uint8_t bad_header[PROTOCOL_HEADER_SIZE] = {0};
     char byte;
     pid_t child = start_server(&output);
@@ -172,6 +174,8 @@ int main(void)
     strcpy(reconnect_payload, last_response + 3);
     CHECK(send_request(carol, MSG_CONNECT, 3U, "Carol"));
     CHECK(receive_type(carol, MSG_CONNECT_RESULT, 3U, "OK|P003|"));
+    CHECK(strlen(last_response + 3U) < sizeof(carol_reconnect));
+    strcpy(carol_reconnect, last_response + 3U);
     /* A peer leaving a header incomplete must not block the other clients;
        once the invalid header is complete, only that peer is disconnected. */
     CHECK(send(rogue, bad_header + 1U, sizeof(bad_header) - 1U, 0) ==
@@ -180,22 +184,51 @@ int main(void)
     close(rogue);
     rogue = -1;
     CHECK(join_room(alice, 4U, "R001"));
-    CHECK(join_room(bob, 5U, "R001"));
+    CHECK(send_request(bob, MSG_JOIN_ROOM, 5U, "R001"));
+    CHECK(receive_type(bob, MSG_JOIN_RESULT, 5U, "PENDING|R001"));
+    CHECK(send_request(alice, MSG_ROOM_CONTROL, 12U, "APPROVE|P002"));
+    CHECK(receive_type(alice, MSG_ROOM_CONTROL_RESULT, 12U, "OK"));
+    CHECK(receive_type(bob, MSG_JOIN_DECISION, 0U, "R001|APPROVED"));
     CHECK(join_room(carol, 6U, "R002"));
-    CHECK(send_request(alice, MSG_PLACE_BID, 7U, "R001|A001|100000"));
-    CHECK(receive_type(alice, MSG_BID_RESULT, 7U, "OK|R001|100000"));
-    CHECK(receive_type(bob, MSG_BID_UPDATE, 0U, "R001|A001|100000|P001"));
-    CHECK(receive_type(alice, MSG_AUCTION_RESULT, 0U, "R001|A001|SOLD|P001|100000"));
-    CHECK(receive_type(bob, MSG_AUCTION_RESULT, 0U, "R001|A001|SOLD|P001|100000"));
+
+    dave = connect_client(port);
+    CHECK(dave >= 0);
+    observed[3].fd = dave; observed[3].room = "R002";
+    CHECK(send_request(dave, MSG_CONNECT, 13U, "Dave"));
+    CHECK(receive_type(dave, MSG_CONNECT_RESULT, 13U, "OK|P004|"));
+    CHECK(send_request(dave, MSG_JOIN_ROOM, 14U, "R002"));
+    CHECK(receive_type(dave, MSG_JOIN_RESULT, 14U, "PENDING|R002"));
+    CHECK(send_request(carol, MSG_ROOM_CONTROL, 15U, "APPROVE|P004"));
+    CHECK(receive_type(carol, MSG_ROOM_CONTROL_RESULT, 15U, "OK"));
+    CHECK(receive_type(dave, MSG_JOIN_DECISION, 0U, "R002|APPROVED"));
+    CHECK(send_request(alice, MSG_ROOM_CONTROL, 16U, "START"));
+    CHECK(receive_type(alice, MSG_ROOM_CONTROL_RESULT, 16U, "OK"));
+    CHECK(send_request(carol, MSG_ROOM_CONTROL, 17U, "START"));
+    CHECK(receive_type(carol, MSG_ROOM_CONTROL_RESULT, 17U, "OK"));
+    CHECK(receive_type(bob, MSG_AUCTION_STARTED, 0U, "R001|A001|5000"));
+    CHECK(receive_type(dave, MSG_AUCTION_STARTED, 0U, "R002|A001|5000"));
+    {
+        const struct timespec pause = {2, 0};
+        CHECK(nanosleep(&pause, NULL) == 0);
+    }
+    CHECK(send_request(bob, MSG_PLACE_BID, 7U, "R001|A001|100000"));
+    CHECK(receive_type(bob, MSG_BID_RESULT, 7U, "OK|R001|100000"));
+    CHECK(receive_type(alice, MSG_BID_UPDATE, 0U, "R001|A001|100000|P002"));
+    CHECK(receive_type(bob, MSG_TIME_UPDATE, 0U, "R001|A001|5000"));
+    CHECK(send_request(alice, MSG_PLACE_BID, 18U, "R001|A001|105000"));
+    CHECK(receive_type(alice, MSG_BID_RESULT, 18U, "FAIL|PRICE_TOO_LOW|110000"));
+    close(bob);
+    bob = -1;
     CHECK(receive_type(carol, MSG_AUCTION_RESULT, 0U, "R002|A001|NO_BID"));
-    CHECK(observed[0].updates <= 1U && observed[1].updates <= 1U &&
-          observed[2].updates <= 1U);
+    CHECK(send_request(alice, MSG_GET_AUCTION_STATE, 19U, "R001"));
+    CHECK(receive_type(alice, MSG_AUCTION_STATE, 19U, "R001|A001|RUNNING|100000|P002|"));
+    CHECK(receive_type(alice, MSG_AUCTION_RESULT, 0U, "R001|A001|SOLD|P002|100000"));
+    CHECK(observed[0].updates == 1U && observed[1].updates == 1U &&
+          observed[2].updates == 0U);
     CHECK(observed[0].warnings > 0U && observed[1].warnings > 0U &&
           observed[2].warnings > 0U);
     CHECK(send_request(alice, MSG_PLACE_BID, 8U, "R001|A001|110000"));
     CHECK(receive_type(alice, MSG_BID_RESULT, 8U, "FAIL|AUCTION_NOT_ACTIVE"));
-    close(bob);
-    bob = -1;
     bob = connect_client(port);
     CHECK(bob >= 0);
     observed[1].fd = bob;
@@ -203,17 +236,83 @@ int main(void)
     CHECK(send_request(bob, MSG_RECONNECT, 9U, reconnect_payload));
     CHECK(receive_type(bob, MSG_RECONNECT_RESULT, 9U, "OK|P002|"));
     CHECK(receive_type(bob, MSG_AUCTION_RESULT, 0U,
-                       "R001|A001|SOLD|P001|100000"));
+                       "R001|A001|SOLD|P002|100000"));
     CHECK(send_request(bob, MSG_GET_SESSION_STATE, 10U, ""));
     CHECK(receive_type(bob, MSG_SESSION_STATE, 10U, "OK|R001"));
     CHECK(send_request(bob, MSG_GET_AUCTION_STATE, 11U, "R001"));
     CHECK(receive_type(bob, MSG_AUCTION_STATE, 11U,
-                       "R001|A001|ENDED|100000|P001|0|100000|10000|1"));
+                       "R001|A001|ENDED|100000|P002|0|100000|10000|1"));
+    close(bob);
+    bob = -1;
+    CHECK(send_request(alice, MSG_ROOM_CONTROL, 20U, "REOPEN"));
+    CHECK(receive_type(alice, MSG_ROOM_CONTROL_RESULT, 20U, "OK"));
+    bob = connect_client(port);
+    CHECK(bob >= 0);
+    observed[1].fd = bob;
+    CHECK(send_request(bob, MSG_RECONNECT, 31U, reconnect_payload));
+    CHECK(receive_type(bob, MSG_RECONNECT_RESULT, 31U, "OK|P002|"));
+    CHECK(receive_type(bob, MSG_SAVED_AUCTION_RESULT, 0U,
+                       "R001|A001|SOLD|P002|100000"));
+    CHECK(send_request(bob, MSG_GET_SESSION_STATE, 32U, ""));
+    CHECK(receive_type(bob, MSG_SESSION_STATE, 32U, "OK|R001"));
+    CHECK(send_request(bob, MSG_GET_AUCTION_STATE, 21U, "R001"));
+    CHECK(receive_type(bob, MSG_AUCTION_STATE, 21U,
+                       "R001|A002|WAITING|0|-1|0|100000|10000|0"));
+    CHECK(send_request(bob, MSG_PLACE_BID, 22U, "R001|A001|110000"));
+    CHECK(receive_type(bob, MSG_BID_RESULT, 22U, "FAIL|AUCTION_NOT_FOUND"));
+    CHECK(send_request(bob, MSG_PLACE_BID, 23U, "R001|A002|100000"));
+    CHECK(receive_type(bob, MSG_BID_RESULT, 23U, "FAIL|AUCTION_NOT_ACTIVE"));
+
+    close(carol);
+    close(dave);
+    carol = -1;
+    dave = -1;
+    eve = connect_client(port);
+    CHECK(eve >= 0);
+    CHECK(send_request(eve, MSG_CONNECT, 24U, "Eve"));
+    CHECK(receive_type(eve, MSG_CONNECT_RESULT, 24U, "OK|P005|"));
+    CHECK(send_request(eve, MSG_JOIN_ROOM, 25U, "R002"));
+    CHECK(receive_type(eve, MSG_JOIN_RESULT, 25U, "FAIL|ROOM_RECONNECT_GRACE"));
+    {
+        const struct timespec pause = {2, 200000000};
+        CHECK(nanosleep(&pause, NULL) == 0);
+    }
+    CHECK(join_room(eve, 26U, "R002"));
+    CHECK(send_request(eve, MSG_GET_LOBBY_STATE, 27U, ""));
+    CHECK(receive_type(eve, MSG_LOBBY_STATE, 27U, "R002|A002|WAITING|P005|1|1|"));
+    carol = connect_client(port);
+    CHECK(carol >= 0);
+    CHECK(send_request(carol, MSG_RECONNECT, 28U, carol_reconnect));
+    CHECK(receive_type(carol, MSG_RECONNECT_RESULT, 28U, "OK|P003|"));
+    CHECK(receive_type(carol, MSG_SAVED_AUCTION_RESULT, 0U, "R002|A001|NO_BID"));
+    CHECK(send_request(carol, MSG_GET_SESSION_STATE, 29U, ""));
+    CHECK(receive_type(carol, MSG_SESSION_STATE, 29U, "OK|-1"));
+    CHECK(send_request(carol, MSG_JOIN_ROOM, 30U, "R002"));
+    CHECK(receive_type(carol, MSG_JOIN_RESULT, 30U, "PENDING|R002"));
+
+    observed[0].results = 0U;
+    CHECK(send_request(alice, MSG_ROOM_CONTROL, 33U, "START"));
+    CHECK(receive_type(alice, MSG_ROOM_CONTROL_RESULT, 33U, "OK"));
+    CHECK(receive_type(bob, MSG_AUCTION_STARTED, 0U, "R001|A002|5000"));
+    close(bob);
+    bob = -1;
+    CHECK(receive_type(alice, MSG_AUCTION_RESULT, 0U, "R001|A002|NO_BID"));
+    bob = connect_client(port);
+    CHECK(bob >= 0);
+    observed[1].fd = bob;
+    observed[1].results = 0U;
+    CHECK(send_request(bob, MSG_RECONNECT, 34U, reconnect_payload));
+    CHECK(receive_type(bob, MSG_RECONNECT_RESULT, 34U, "OK|P002|"));
+    CHECK(receive_type(bob, MSG_SAVED_AUCTION_RESULT, 0U,
+                       "R001|A001|SOLD|P002|100000"));
+    CHECK(receive_type(bob, MSG_AUCTION_RESULT, 0U, "R001|A002|NO_BID"));
     status = EXIT_SUCCESS;
 cleanup:
     if (alice >= 0) close(alice);
     if (bob >= 0) close(bob);
     if (carol >= 0) close(carol);
+    if (dave >= 0) close(dave);
+    if (eve >= 0) close(eve);
     if (rogue >= 0) close(rogue);
     if (child > 0) { kill(child, SIGTERM); waitpid(child, NULL, 0); }
     if (output >= 0) close(output);

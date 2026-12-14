@@ -78,7 +78,7 @@ static int make_token(char token[SESSION_TOKEN_CAPACITY])
     return 0;
 }
 
-static struct participant *find_participant(struct auction_state *state,
+struct participant *find_participant(struct auction_state *state,
                                             const char *participant_id)
 {
     size_t index;
@@ -123,11 +123,12 @@ static void add_default_room(struct auction_state *state, const char *name)
     (void)snprintf(room->id, sizeof(room->id), "R%03" PRIu32,
                    state->next_room_number++);
     (void)snprintf(room->name, sizeof(room->name), "%s", name);
-    (void)snprintf(room->owner_id, sizeof(room->owner_id), "%s", "SYSTEM");
     room->participant_count = 0;
+    room->online_quorum = DEFAULT_ONLINE_QUORUM;
     room->ended = false;
     (void)snprintf(room->auction_id, sizeof(room->auction_id), "A001");
-    room->auction_status = AUCTION_RUNNING;
+    room->round_number = 1U;
+    room->auction_status = AUCTION_WAITING;
     room->starting_price = 100000;
     room->current_price = 0;
     room->min_increment = 10000;
@@ -251,9 +252,11 @@ enum state_result auction_room_create(struct auction_state *state,
     (void)snprintf(new_room->owner_id, sizeof(new_room->owner_id), "%s",
                    owner->id);
     new_room->participant_count = 0;
+    new_room->online_quorum = DEFAULT_ONLINE_QUORUM;
     new_room->ended = false;
     (void)snprintf(new_room->auction_id, sizeof(new_room->auction_id), "A001");
-    new_room->auction_status = AUCTION_RUNNING;
+    new_room->round_number = 1U;
+    new_room->auction_status = AUCTION_WAITING;
     new_room->starting_price = 100000;
     new_room->current_price = 0;
     new_room->min_increment = 10000;
@@ -366,6 +369,7 @@ enum state_result auction_room_join(struct auction_state *state,
     room->participant_count++;
     (void)snprintf(participant->current_room_id,
                    sizeof(participant->current_room_id), "%s", room_id);
+    participant->pending_room_id[0] = '\0';
     return STATE_OK;
 }
 
@@ -417,12 +421,94 @@ enum state_result auction_room_leave(struct auction_state *state,
     return STATE_OK;
 }
 
-bool auction_room_timer_start(struct auction_room *room, uint64_t now_ms,
-                              uint64_t duration_ms)
+size_t auction_room_online_count(const struct auction_state *state,
+                                 const struct auction_room *room)
 {
-    if (room == NULL || room->ended || room->timer_active ||
-        room->auction_status != AUCTION_RUNNING ||
-        duration_ms < AUCTION_MIN_DURATION_MS ||
+    size_t online = 0;
+    for (size_t index = 0; index < state->participant_count; index++) {
+        const struct participant *member = &state->participants[index];
+        if (member->connected && strcmp(member->current_room_id, room->id) == 0) {
+            online++;
+        }
+    }
+    return online;
+}
+
+void auction_room_select_owner(struct auction_state *state,
+                               struct auction_room *room)
+{
+    struct participant *owner = find_participant(state, room->owner_id);
+    if (owner != NULL && owner->connected &&
+        strcmp(owner->current_room_id, room->id) == 0) {
+        return;
+    }
+    room->owner_id[0] = '\0';
+    for (size_t index = 0; index < room->participant_count; index++) {
+        struct participant *member = find_participant(state, room->participant_ids[index]);
+        if (member != NULL && member->connected) {
+            (void)snprintf(room->owner_id, sizeof(room->owner_id), "%s", member->id);
+            return;
+        }
+    }
+}
+
+bool auction_room_reopen(struct auction_room *room)
+{
+    if (room == NULL || room->auction_status != AUCTION_ENDED ||
+        room->round_number >= 999999U) {
+        return false;
+    }
+    room->round_number++;
+    (void)snprintf(room->auction_id, sizeof(room->auction_id), "A%03u",
+                   room->round_number);
+    room->auction_status = AUCTION_WAITING;
+    room->ended = false;
+    room->deadline_ms = 0U;
+    room->reconnect_grace_active = false;
+    room->warning_30_sent = false;
+    room->warning_10_sent = false;
+    room->current_price = 0;
+    room->highest_bidder_id[0] = '\0';
+    room->has_bid = false;
+    room->bid_count = 0U;
+    return true;
+}
+
+bool auction_room_release_offline_members(struct auction_state *state,
+                                         struct auction_room *room,
+                                         uint64_t now_ms, uint64_t grace_ms)
+{
+    if (!room->ended || room->participant_count == 0U ||
+        auction_room_online_count(state, room) != 0U) {
+        room->reconnect_grace_active = false;
+        return false;
+    }
+    if (!room->reconnect_grace_active) {
+        room->reconnect_grace_started_ms = now_ms;
+        room->reconnect_grace_active = true;
+    }
+    if (now_ms < room->reconnect_grace_started_ms ||
+        now_ms - room->reconnect_grace_started_ms < grace_ms) {
+        return false;
+    }
+
+    for (size_t index = 0; index < state->participant_count; index++) {
+        struct participant *member = &state->participants[index];
+        if (strcmp(member->current_room_id, room->id) == 0) {
+            (void)snprintf(member->current_room_id, sizeof(member->current_room_id), "%s", NO_ROOM);
+        }
+    }
+    memset(room->participant_ids, 0, sizeof(room->participant_ids));
+    room->participant_count = 0U;
+    room->owner_id[0] = '\0';
+    room->reconnect_grace_active = false;
+    return true;
+}
+
+static bool set_deadline(struct auction_room *room, uint64_t now_ms,
+                         uint64_t duration_ms)
+{
+    if (duration_ms < AUCTION_MIN_DURATION_MS ||
         duration_ms > AUCTION_MAX_DURATION_MS ||
         now_ms > UINT64_MAX - duration_ms) {
         return false;
@@ -434,6 +520,25 @@ bool auction_room_timer_start(struct auction_room *room, uint64_t now_ms,
     return true;
 }
 
+bool auction_room_timer_start(struct auction_room *room, uint64_t now_ms,
+                              uint64_t duration_ms)
+{
+    if (room == NULL || room->ended || room->timer_active ||
+        room->auction_status != AUCTION_WAITING ||
+        !set_deadline(room, now_ms, duration_ms)) {
+        return false;
+    }
+    room->auction_status = AUCTION_RUNNING;
+    return true;
+}
+
+bool auction_room_timer_reset(struct auction_room *room, uint64_t now_ms,
+                              uint64_t duration_ms)
+{
+    return room != NULL && room->timer_active && now_ms < room->deadline_ms &&
+           set_deadline(room, now_ms, duration_ms);
+}
+
 uint64_t auction_room_remaining_ms(const struct auction_room *room,
                                    uint64_t now_ms)
 {
@@ -443,13 +548,33 @@ uint64_t auction_room_remaining_ms(const struct auction_room *room,
     return room->deadline_ms - now_ms;
 }
 
-bool auction_room_expire(struct auction_room *room, uint64_t now_ms)
+bool auction_room_expire(struct auction_state *state, struct auction_room *room,
+                         uint64_t now_ms)
 {
-    if (room == NULL || !room->timer_active || now_ms < room->deadline_ms) {
+    struct saved_auction_result result = {0};
+
+    if (state == NULL || room == NULL || !room->timer_active || now_ms < room->deadline_ms) {
         return false;
     }
     room->timer_active = false;
     room->ended = true;
     room->auction_status = AUCTION_ENDED;
+
+    (void)snprintf(result.room_id, sizeof(result.room_id), "%s", room->id);
+    (void)snprintf(result.auction_id, sizeof(result.auction_id), "%s", room->auction_id);
+    if (room->has_bid) {
+        (void)snprintf(result.winner_id, sizeof(result.winner_id), "%s", room->highest_bidder_id);
+        result.price = room->current_price;
+    }
+    for (size_t index = 0; index < state->participant_count; index++) {
+        struct participant *member = &state->participants[index];
+        bool won = room->has_bid && strcmp(member->id, result.winner_id) == 0;
+        if (won || strcmp(member->current_room_id, room->id) == 0) {
+            member->saved_result = result;
+        }
+        if (won) {
+            member->last_win = result;
+        }
+    }
     return true;
 }
