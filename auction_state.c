@@ -127,7 +127,7 @@ static void add_default_room(struct auction_state *state, const char *name)
     room->participant_count = 0;
     room->ended = false;
     (void)snprintf(room->auction_id, sizeof(room->auction_id), "A001");
-    room->auction_status = AUCTION_RUNNING;
+    room->auction_status = AUCTION_WAITING;
     room->starting_price = 100000;
     room->current_price = 0;
     room->min_increment = 10000;
@@ -253,7 +253,44 @@ enum state_result auction_room_create(struct auction_state *state,
     new_room->participant_count = 0;
     new_room->ended = false;
     (void)snprintf(new_room->auction_id, sizeof(new_room->auction_id), "A001");
-    new_room->auction_status = AUCTION_RUNNING;
+    new_room->auction_status = AUCTION_WAITING;
+    new_room->starting_price = 100000;
+    new_room->current_price = 0;
+    new_room->min_increment = 10000;
+    new_room->has_bid = false;
+    new_room->bid_count = 0;
+    new_room->highest_bidder_id[0] = '\0';
+    *room = new_room;
+    return STATE_OK;
+}
+
+enum state_result auction_room_create_by_server(struct auction_state *state,
+                                                const char *name,
+                                                struct auction_room **room)
+{
+    struct auction_room *new_room;
+
+    if (state == NULL || room == NULL || name == NULL ||
+        !is_safe_text(name, ROOM_NAME_CAPACITY)) {
+        return STATE_INVALID_ARGUMENT;
+    }
+    if (state->room_count == MAX_AUCTION_ROOMS) {
+        return STATE_CAPACITY_REACHED;
+    }
+    if (room_name_exists(state, name)) {
+        return STATE_DUPLICATE_NAME;
+    }
+
+    new_room = &state->rooms[state->room_count++];
+    (void)snprintf(new_room->id, sizeof(new_room->id), "R%03" PRIu32,
+                   state->next_room_number++);
+    (void)snprintf(new_room->name, sizeof(new_room->name), "%s", name);
+    (void)snprintf(new_room->owner_id, sizeof(new_room->owner_id), "%s",
+                   "SYSTEM");
+    new_room->participant_count = 0;
+    new_room->ended = false;
+    (void)snprintf(new_room->auction_id, sizeof(new_room->auction_id), "A001");
+    new_room->auction_status = AUCTION_WAITING;
     new_room->starting_price = 100000;
     new_room->current_price = 0;
     new_room->min_increment = 10000;
@@ -334,6 +371,7 @@ enum state_result auction_room_join(struct auction_state *state,
                                     const char *room_id)
 {
     struct auction_room *room;
+    struct auction_room *previous_room = NULL;
     size_t index;
 
     if (state == NULL || participant == NULL ||
@@ -347,18 +385,29 @@ enum state_result auction_room_join(struct auction_state *state,
     }
     if (participant->current_room_id[0] != '-' &&
         strcmp(participant->current_room_id, NO_ROOM) != 0) {
-        return STATE_ALREADY_CONNECTED;
+        previous_room = auction_room_find(state, participant->current_room_id);
+        if (previous_room == NULL) {
+            return STATE_INTERNAL_ERROR;
+        }
+        if (!previous_room->ended) {
+            return STATE_ALREADY_CONNECTED;
+        }
     }
     if (room->ended) {
         return STATE_ROOM_ENDED;
-    }
-    if (room->participant_count >= MAX_PARTICIPANTS_PER_ROOM) {
-        return STATE_ROOM_FULL;
     }
     for (index = 0; index < room->participant_count; index++) {
         if (strcmp(room->participant_ids[index], participant->id) == 0) {
             return STATE_ALREADY_CONNECTED;
         }
+    }
+    if (room->participant_count >= MAX_PARTICIPANTS_PER_ROOM) {
+        return STATE_ROOM_FULL;
+    }
+
+    if (previous_room != NULL &&
+        auction_room_leave(state, participant, previous_room->id) != STATE_OK) {
+        return STATE_INTERNAL_ERROR;
     }
 
     (void)snprintf(room->participant_ids[room->participant_count],
@@ -420,7 +469,16 @@ enum state_result auction_room_leave(struct auction_state *state,
 bool auction_room_timer_start(struct auction_room *room, uint64_t now_ms,
                               uint64_t duration_ms)
 {
-    if (room == NULL || room->ended || room->timer_active ||
+    if (room == NULL || room->timer_active) {
+        return false;
+    }
+    return auction_room_timer_reset(room, now_ms, duration_ms);
+}
+
+bool auction_room_timer_reset(struct auction_room *room, uint64_t now_ms,
+                              uint64_t duration_ms)
+{
+    if (room == NULL || room->ended ||
         room->auction_status != AUCTION_RUNNING ||
         duration_ms < AUCTION_MIN_DURATION_MS ||
         duration_ms > AUCTION_MAX_DURATION_MS ||

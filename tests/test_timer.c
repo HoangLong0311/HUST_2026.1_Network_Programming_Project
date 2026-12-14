@@ -15,14 +15,19 @@ static void test_deadline_and_one_time_expiry(void)
     auction_state_init(&state);
     room = auction_room_find(&state, "R001");
     assert(room != NULL);
+    assert(room->auction_status == AUCTION_WAITING);
+    assert(!room->timer_active);
+    assert(auction_room_remaining_ms(room, 1000U) == 0U);
+    assert(!auction_room_expire(room, UINT64_MAX));
+    assert(auction_place_bid(room, "P001", 100000, &minimum) == AUCTION_BID_OK);
     assert(room->auction_status == AUCTION_RUNNING);
+    assert(room->has_bid);
     assert(auction_room_timer_start(room, 1000U, 5000U));
     assert(auction_room_remaining_ms(room, 1000U) == 5000U);
     assert(auction_room_remaining_ms(room, 5999U) == 1U);
     assert(!auction_room_expire(room, 5999U));
     assert(!room->warning_30_sent);
     assert(!room->warning_10_sent);
-    assert(auction_place_bid(room, "P001", 100000, &minimum) == AUCTION_BID_OK);
     assert(auction_room_remaining_ms(room, 6000U) == 0U);
     assert(auction_room_expire(room, 6000U));
     assert(room->ended && room->auction_status == AUCTION_ENDED);
@@ -35,7 +40,34 @@ static void test_deadline_and_one_time_expiry(void)
            AUCTION_BID_NOT_ACTIVE);
 }
 
-static void test_independent_room_deadlines_and_no_bids(void)
+static void test_each_valid_bid_resets_deadline_and_warnings(void)
+{
+    struct auction_state state;
+    struct auction_room *room;
+    int64_t minimum;
+
+    auction_state_init(&state);
+    room = auction_room_find(&state, "R001");
+    assert(room != NULL);
+    assert(auction_place_bid(room, "P001", 100000, &minimum) == AUCTION_BID_OK);
+    assert(auction_room_timer_start(room, 100U, 5000U));
+    room->warning_30_sent = true;
+    room->warning_10_sent = true;
+
+    assert(auction_place_bid(room, "P002", 110000, &minimum) == AUCTION_BID_OK);
+    assert(auction_room_timer_reset(room, 2500U, 5000U));
+    assert(room->deadline_ms == 7500U);
+    assert(auction_room_remaining_ms(room, 2500U) == 5000U);
+    assert(!room->warning_30_sent);
+    assert(!room->warning_10_sent);
+    assert(!auction_room_expire(room, 7499U));
+    assert(auction_room_expire(room, 7500U));
+    assert(room->ended && room->has_bid);
+    assert(room->current_price == 110000);
+    assert(strcmp(room->highest_bidder_id, "P002") == 0);
+}
+
+static void test_rooms_without_bids_do_not_start_or_expire(void)
 {
     struct auction_state state;
     struct auction_room *first;
@@ -45,28 +77,30 @@ static void test_independent_room_deadlines_and_no_bids(void)
     first = auction_room_find(&state, "R001");
     second = auction_room_find(&state, "R002");
     assert(first != NULL && second != NULL);
-    assert(auction_room_timer_start(first, 100U, 1000U));
-    assert(auction_room_timer_start(second, 100U, 3000U));
-    assert(auction_room_expire(first, 1100U));
-    assert(first->ended && !first->has_bid);
-    assert(!second->ended && second->auction_status == AUCTION_RUNNING);
-    assert(auction_room_remaining_ms(second, 1100U) == 2000U);
-    assert(!auction_room_expire(second, 3099U));
-    assert(auction_room_expire(second, 3100U));
-    assert(second->ended && !second->has_bid);
+    assert(!first->timer_active && !second->timer_active);
+    assert(auction_room_remaining_ms(first, UINT64_MAX) == 0U);
+    assert(auction_room_remaining_ms(second, UINT64_MAX) == 0U);
+    assert(!auction_room_expire(first, UINT64_MAX));
+    assert(!auction_room_expire(second, UINT64_MAX));
+    assert(!first->ended && !second->ended);
+    assert(first->auction_status == AUCTION_WAITING);
+    assert(second->auction_status == AUCTION_WAITING);
 }
 
 static void test_invalid_duration_and_overflow(void)
 {
     struct auction_state state;
     struct auction_room *room;
+    int64_t minimum;
 
     auction_state_init(&state);
     room = auction_room_find(&state, "R001");
     assert(room != NULL);
     assert(!auction_room_timer_start(NULL, 0U, 1000U));
+    assert(!auction_room_timer_reset(NULL, 0U, 1000U));
     assert(auction_room_remaining_ms(NULL, 0U) == 0U);
     assert(!auction_room_expire(NULL, UINT64_MAX));
+    assert(auction_place_bid(room, "P001", 100000, &minimum) == AUCTION_BID_OK);
     assert(!auction_room_timer_start(room, 0U, 0U));
     assert(!auction_room_timer_start(room, 0U, 999U));
     assert(!auction_room_timer_start(room, 0U, 3600001U));
@@ -75,12 +109,14 @@ static void test_invalid_duration_and_overflow(void)
     assert(auction_room_timer_start(room, 0U, 3600000U));
     assert(!auction_room_timer_start(room, 10U, 1000U));
     assert(auction_room_remaining_ms(room, 10U) == 3599990U);
+    assert(!auction_room_timer_reset(room, UINT64_MAX - 999U, 1000U));
 }
 
 int main(void)
 {
     test_deadline_and_one_time_expiry();
-    test_independent_room_deadlines_and_no_bids();
+    test_each_valid_bid_resets_deadline_and_warnings();
+    test_rooms_without_bids_do_not_start_or_expire();
     test_invalid_duration_and_overflow();
     puts("auction timer tests passed");
     return 0;

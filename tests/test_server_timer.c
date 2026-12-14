@@ -141,6 +141,28 @@ static int join_room(int fd, uint32_t id, const char *room)
            receive_type(fd, MSG_ROOM_STATE, id, room);
 }
 
+static int no_message_for(int fd, int timeout_ms)
+{
+    struct pollfd descriptor = {fd, POLLIN, 0};
+    int ready;
+
+    do {
+        ready = poll(&descriptor, 1, timeout_ms);
+    } while (ready < 0 && errno == EINTR);
+    return ready == 0;
+}
+
+static void wait_ms(long milliseconds)
+{
+    struct timespec delay = {
+        milliseconds / 1000L,
+        (milliseconds % 1000L) * 1000000L
+    };
+
+    while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {
+    }
+}
+
 int main(void)
 {
     int output = -1, alice = -1, bob = -1, carol = -1, rogue = -1;
@@ -182,18 +204,36 @@ int main(void)
     CHECK(join_room(alice, 4U, "R001"));
     CHECK(join_room(bob, 5U, "R001"));
     CHECK(join_room(carol, 6U, "R002"));
+    CHECK(no_message_for(alice, 500));
+    CHECK(no_message_for(carol, 500));
+
     CHECK(send_request(alice, MSG_PLACE_BID, 7U, "R001|A001|100000"));
     CHECK(receive_type(alice, MSG_BID_RESULT, 7U, "OK|R001|100000"));
+    CHECK(receive_type(alice, MSG_BID_UPDATE, 0U, "R001|A001|100000|P001"));
+    CHECK(receive_type(alice, MSG_TIME_UPDATE, 0U, "R001|A001|"));
     CHECK(receive_type(bob, MSG_BID_UPDATE, 0U, "R001|A001|100000|P001"));
-    CHECK(receive_type(alice, MSG_AUCTION_RESULT, 0U, "R001|A001|SOLD|P001|100000"));
-    CHECK(receive_type(bob, MSG_AUCTION_RESULT, 0U, "R001|A001|SOLD|P001|100000"));
-    CHECK(receive_type(carol, MSG_AUCTION_RESULT, 0U, "R002|A001|NO_BID"));
-    CHECK(observed[0].updates <= 1U && observed[1].updates <= 1U &&
-          observed[2].updates <= 1U);
+    CHECK(receive_type(bob, MSG_TIME_UPDATE, 0U, "R001|A001|"));
+
+    wait_ms(2500L);
+    CHECK(send_request(bob, MSG_PLACE_BID, 8U, "R001|A001|110000"));
+    CHECK(receive_type(bob, MSG_BID_RESULT, 8U, "OK|R001|110000"));
+    CHECK(receive_type(bob, MSG_BID_UPDATE, 0U, "R001|A001|110000|P002"));
+    CHECK(receive_type(bob, MSG_TIME_UPDATE, 0U, "R001|A001|"));
+    CHECK(receive_type(alice, MSG_BID_UPDATE, 0U, "R001|A001|110000|P002"));
+    CHECK(receive_type(alice, MSG_TIME_UPDATE, 0U, "R001|A001|"));
+
+    CHECK(receive_type(alice, MSG_AUCTION_RESULT, 0U,
+                       "R001|A001|SOLD|P002|110000"));
+    CHECK(receive_type(bob, MSG_AUCTION_RESULT, 0U,
+                       "R001|A001|SOLD|P002|110000"));
+    CHECK(no_message_for(carol, 500));
+    CHECK(observed[0].updates == 2U && observed[1].updates == 2U &&
+          observed[2].updates == 0U);
     CHECK(observed[0].warnings > 0U && observed[1].warnings > 0U &&
-          observed[2].warnings > 0U);
-    CHECK(send_request(alice, MSG_PLACE_BID, 8U, "R001|A001|110000"));
-    CHECK(receive_type(alice, MSG_BID_RESULT, 8U, "FAIL|AUCTION_NOT_ACTIVE"));
+          observed[2].warnings == 0U);
+    CHECK(observed[2].results == 0U);
+    CHECK(send_request(alice, MSG_PLACE_BID, 9U, "R001|A001|120000"));
+    CHECK(receive_type(alice, MSG_BID_RESULT, 9U, "FAIL|AUCTION_NOT_ACTIVE"));
     close(bob);
     bob = -1;
     bob = connect_client(port);
@@ -203,12 +243,12 @@ int main(void)
     CHECK(send_request(bob, MSG_RECONNECT, 9U, reconnect_payload));
     CHECK(receive_type(bob, MSG_RECONNECT_RESULT, 9U, "OK|P002|"));
     CHECK(receive_type(bob, MSG_AUCTION_RESULT, 0U,
-                       "R001|A001|SOLD|P001|100000"));
+                       "R001|A001|SOLD|P002|110000"));
     CHECK(send_request(bob, MSG_GET_SESSION_STATE, 10U, ""));
     CHECK(receive_type(bob, MSG_SESSION_STATE, 10U, "OK|R001"));
     CHECK(send_request(bob, MSG_GET_AUCTION_STATE, 11U, "R001"));
     CHECK(receive_type(bob, MSG_AUCTION_STATE, 11U,
-                       "R001|A001|ENDED|100000|P001|0|100000|10000|1"));
+                       "R001|A001|ENDED|110000|P002|0|100000|10000|2"));
     status = EXIT_SUCCESS;
 cleanup:
     if (alice >= 0) close(alice);

@@ -33,12 +33,15 @@ enum auction_bid_result auction_place_bid(struct auction_room *room,
     time_t now;
 
     if (room == NULL || participant_id == NULL || minimum_bid == NULL ||
-        room->auction_status != AUCTION_RUNNING || room->ended) {
+        (room->auction_status != AUCTION_RUNNING &&
+         room->auction_status != AUCTION_WAITING) || room->ended) {
         if (minimum_bid != NULL) {
             *minimum_bid = 0;
         }
-        return room != NULL && (room->auction_status != AUCTION_RUNNING ||
-                                room->ended)
+        return room != NULL &&
+                       ((room->auction_status != AUCTION_RUNNING &&
+                         room->auction_status != AUCTION_WAITING) ||
+                        room->ended)
                    ? AUCTION_BID_NOT_ACTIVE
                    : AUCTION_BID_SERVER_ERROR;
     }
@@ -69,6 +72,7 @@ enum auction_bid_result auction_place_bid(struct auction_room *room,
 
     room->current_price = amount;
     room->has_bid = true;
+    room->auction_status = AUCTION_RUNNING;
     (void)snprintf(room->highest_bidder_id,
                    sizeof(room->highest_bidder_id), "%s", participant_id);
     room->bid_count++;

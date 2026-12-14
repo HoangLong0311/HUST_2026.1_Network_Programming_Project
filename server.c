@@ -870,6 +870,10 @@ static int handle_place_bid(int socket_fd, const struct message *message,
         return send_text(socket_fd, MSG_BID_RESULT,
                          message->header.request_id, "FAIL|SERVER_ERROR");
     }
+    if (now > UINT64_MAX - auction_duration_ms) {
+        return send_text(socket_fd, MSG_BID_RESULT,
+                         message->header.request_id, "FAIL|SERVER_ERROR");
+    }
     process_room_timer(room, now, clients, client_count);
     bid_result = auction_place_bid(room, participant->id, amount, &minimum);
     if (bid_result == AUCTION_BID_PRICE_TOO_LOW) {
@@ -911,6 +915,11 @@ static int handle_place_bid(int socket_fd, const struct message *message,
         int response_result;
         (void)snprintf(payload, sizeof(payload), "OK|%s|%" PRId64,
                        room_id, amount);
+        if (!auction_room_timer_reset(room, now, auction_duration_ms)) {
+            logger_event(&server_logger, "ERROR",
+                         "[BID] failed to reset auction timer");
+            return PROTOCOL_ERROR;
+        }
         response_result = send_text(socket_fd, MSG_BID_RESULT,
                                     message->header.request_id, payload);
         (void)snprintf(event, sizeof(event),
@@ -918,6 +927,11 @@ static int handle_place_bid(int socket_fd, const struct message *message,
                        participant->id, amount, room_id);
         logger_event(&server_logger, "INFO", event);
         broadcast_bid_update(room, state, clients, client_count);
+        (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
+                       room->id, room->auction_id,
+                       auction_room_remaining_ms(room, now));
+        broadcast_room_event(room, MSG_TIME_UPDATE, payload,
+                             clients, client_count);
         (void)snprintf(event, sizeof(event),
                        "[BID UPDATE] %s new_price=%" PRId64 " leader=%s",
                        room_id, amount, participant->id);
@@ -1270,16 +1284,49 @@ static int parse_duration(const char *value, uint64_t *duration)
     return 0;
 }
 
+static void print_server_menu(void)
+{
+    printf("\n===== SERVER MENU =====\n");
+    printf("1. Create room\n");
+    printf("2. List rooms\n");
+    printf("3. Exit\n");
+    printf("Choose: ");
+    fflush(stdout);
+}
+
+static int server_room_name_valid(const char *name)
+{
+    size_t index;
+
+    if (name == NULL || name[0] == '\0') {
+        return 0;
+    }
+    if (strlen(name) >= ROOM_NAME_CAPACITY) {
+        return 0;
+    }
+    for (index = 0; name[index] != '\0'; index++) {
+        unsigned char byte = (unsigned char)name[index];
+        if (byte < 0x20U || byte > 0x7eU || byte == '|') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int main(int argc, char *argv[])
 {
     int server_fd;
     int option = 1;
-    struct pollfd poll_fds[MAX_CLIENTS + 1U];
+    struct pollfd poll_fds[MAX_CLIENTS + 2U];
     struct client_connection clients[MAX_CLIENTS] = {0};
     size_t client_count = 0;
     uint16_t server_port = SERVER_PORT;
     struct auction_state state;
     struct sockaddr_in server_address;
+    char server_input[ROOM_NAME_CAPACITY + 32U];
+    size_t server_input_length = 0;
+    int server_create_mode = 0;
+    int server_exit = 0;
 
     if (argc > 3 || (argc >= 2 && parse_port(argv[1], &server_port) != 0) ||
         (argc == 3 && parse_duration(argv[2], &auction_duration_ms) != 0)) {
@@ -1307,7 +1354,7 @@ int main(int argc, char *argv[])
         perror("setsockopt");
         close(server_fd);
         logger_close(&server_logger);
-        return EXIT_FAILURE;
+        return server_exit ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (fcntl(server_fd, F_SETFL, O_NONBLOCK) < 0) {
         perror("fcntl");
@@ -1342,31 +1389,16 @@ int main(int argc, char *argv[])
         server_port = ntohs(server_address.sin_port);
     }
 
-    {
-        uint64_t now;
-        size_t index;
-        if (monotonic_ms(&now) != 0) {
-            perror("clock_gettime");
-            close(server_fd);
-            logger_close(&server_logger);
-            return EXIT_FAILURE;
-        }
-        for (index = 0; index < state.room_count; index++) {
-            if (!auction_room_timer_start(&state.rooms[index], now,
-                                          auction_duration_ms)) {
-                fprintf(stderr, "Cannot start auction timer\n");
-                close(server_fd);
-                logger_close(&server_logger);
-                return EXIT_FAILURE;
-            }
-        }
-    }
     printf("Server dang lang nghe tai port %u...\n", (unsigned int)server_port);
     fflush(stdout);
+    print_server_menu();
     for (;;) {
         size_t index;
         int ready;
         uint64_t now;
+        if (server_exit) {
+            break;
+        }
 
         if (monotonic_ms(&now) != 0) {
             perror("clock_gettime");
@@ -1377,16 +1409,19 @@ int main(int argc, char *argv[])
         poll_fds[0].fd = server_fd;
         poll_fds[0].events = POLLIN;
         poll_fds[0].revents = 0;
+        poll_fds[1].fd = STDIN_FILENO;
+        poll_fds[1].events = POLLIN;
+        poll_fds[1].revents = 0;
         for (index = 0; index < client_count; index++) {
-            poll_fds[index + 1U].fd = clients[index].socket_fd;
-            poll_fds[index + 1U].events = clients[index].input_closed ? 0 : POLLIN;
+            poll_fds[index + 2U].fd = clients[index].socket_fd;
+            poll_fds[index + 2U].events = clients[index].input_closed ? 0 : POLLIN;
             if (clients[index].output_offset < clients[index].output_length) {
-                poll_fds[index + 1U].events |= POLLOUT;
+                poll_fds[index + 2U].events |= POLLOUT;
             }
-            poll_fds[index + 1U].revents = 0;
+            poll_fds[index + 2U].revents = 0;
         }
 
-        ready = poll(poll_fds, client_count + 1U, 250);
+        ready = poll(poll_fds, client_count + 2U, 250);
         if (ready < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1398,7 +1433,7 @@ int main(int argc, char *argv[])
         for (index = client_count; index > 0; index--) {
             size_t client_index = index - 1U;
             struct client_connection *client = &clients[client_index];
-            short events = poll_fds[client_index + 1U].revents;
+            short events = poll_fds[client_index + 2U].revents;
             int drop = client->output_failed || (events & (POLLERR | POLLNVAL));
 
             if (!drop && client->participant == NULL &&
@@ -1443,6 +1478,78 @@ int main(int argc, char *argv[])
                 close_client(client);
                 clients[client_index] = clients[client_count - 1U];
                 client_count--;
+            }
+        }
+
+        if (poll_fds[1].revents & POLLIN) {
+            char input_chunk[128];
+            ssize_t received = read(STDIN_FILENO, input_chunk,
+                                    sizeof(input_chunk));
+            if (received > 0) {
+                ssize_t byte_index;
+                for (byte_index = 0; byte_index < received; byte_index++) {
+                    char byte = input_chunk[byte_index];
+                    if (byte != '\n' && byte != '\r') {
+                        if (server_input_length + 1U < sizeof(server_input)) {
+                            server_input[server_input_length++] = byte;
+                        }
+                        continue;
+                    }
+
+                    size_t end = server_input_length;
+                    while (end > 0U &&
+                           (server_input[end - 1U] == ' ' ||
+                            server_input[end - 1U] == '\t')) {
+                        end--;
+                    }
+                    server_input[end] = '\0';
+
+                    if (server_create_mode) {
+                        enum state_result result;
+                        struct auction_room *room;
+
+                        if (!server_room_name_valid(server_input)) {
+                            printf("Ten phong khong hop le.\n");
+                        } else {
+                            result = auction_room_create_by_server(
+                                &state, server_input, &room);
+                            if (result == STATE_CAPACITY_REACHED) {
+                                printf("Da dat gioi han so phong.\n");
+                            } else if (result == STATE_DUPLICATE_NAME) {
+                                printf("Ten phong da ton tai.\n");
+                            } else if (result != STATE_OK) {
+                                printf("Khong the tao phong.\n");
+                            } else {
+                                printf("Da tao phong %s|%s.\n",
+                                       room->id, room->name);
+                            }
+                        }
+                        server_create_mode = 0;
+                    } else if (strcmp(server_input, "1") == 0) {
+                        server_create_mode = 1;
+                        printf("Nhap ten phong: ");
+                        fflush(stdout);
+                    } else if (strcmp(server_input, "2") == 0) {
+                        size_t room_index;
+                        printf("Danh sach phong:\n");
+                        for (room_index = 0;
+                             room_index < state.room_count;
+                             room_index++) {
+                            printf("%s|%s\n",
+                                   state.rooms[room_index].id,
+                                   state.rooms[room_index].name);
+                        }
+                    } else if (strcmp(server_input, "3") == 0) {
+                        server_exit = 1;
+                    } else if (server_input_length != 0U) {
+                        printf("Lua chon khong hop le.\n");
+                    }
+
+                    server_input_length = 0;
+                    if (!server_create_mode && !server_exit) {
+                        print_server_menu();
+                    }
+                }
             }
         }
 
