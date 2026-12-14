@@ -9,9 +9,6 @@ hiện tại mở rộng Protocol V1 với:
 - **G6:** PLACE_BID, BID_RESULT, BID_UPDATE và bid history trong RAM.
 - **G7:** timer phiên đấu giá, cảnh báo thời gian và kết quả.
 - **G8:** kiểm thử framing TCP, timer, luồng đấu giá và xử lý lỗi.
-- **Tái sử dụng phòng:** G4 thu hồi chỗ khi phiên đã chốt và phòng chỉ còn
-  thành viên offline. G3 phát lại kết quả lần trước khi họ reconnect. G7
-  điều phối thời gian giữ chỗ, còn G8 kiểm tra hai phía của hạn giữ chỗ.
 
 Server dùng `poll()` để phục vụ nhiều client trong một tiến trình; request và
 timer được xử lý tuần tự trong event loop. Dữ liệu chưa được lưu lâu dài.
@@ -72,25 +69,26 @@ integration test độc lập:
 ./server 25000
 ```
 
-Mặc định mỗi lượt có 180.000 ms (3 phút). Có thể truyền thời lượng
-(1.000–3.600.000 ms) sau port để thử nhanh:
+Thời gian đấu giá mặc định của mỗi phòng là 60000 ms, tính từ khi server tạo
+phòng. Để thử nhanh, truyền thêm thời gian (1000–3600000 ms) sau port:
 
 ```bash
-./server 8080 45000
+./server 8080 15000
 ```
 
-Có thể truyền thêm thời gian giữ chỗ để demo nhanh. Ví dụ sau dùng phiên
-45 giây và giữ chỗ 2 giây sau khi phòng đã hết phiên và không còn ai online.
+Hai phòng mặc định bắt đầu đếm giờ khi server khởi động; phòng mới bắt đầu khi
+được tạo. Hết giờ, server kết thúc phiên một lần, giữ người dẫn đầu và giá hợp
+lệ của G6, rồi thông báo kết quả cho các thành viên đang kết nối. Nếu chưa có
+bid, kết quả là `NO_BID`. Phòng đã kết thúc không nhận thêm bid hoặc thành viên
+mới; hiện chưa có lệnh mở lại phiên. Trạng thái chỉ tồn tại trong RAM.
 
-```bash
-./server 8080 45000 2000
-```
-
-Hai phòng mặc định ở trạng thái chờ khi server khởi động. Timer bắt đầu khi
-chủ phòng ra lệnh và đủ số thành viên đã duyệt, đang kết nối. Một giá mới hợp
-lệ đặt lại toàn bộ thời lượng cho riêng phòng đó. Giá bị từ chối giữ nguyên
-deadline. Client hiện giá như `1.250.000 đ` và chấp nhận cả
-`1250000` lẫn `1.250.000` khi nhập.
+Server chỉ gửi cảnh báo khi còn 30 giây và 10 giây, không gửi cập nhật thời gian
+mỗi giây. Thành viên vừa JOIN hoặc RECONNECT được gửi snapshot thời gian hiện tại;
+nếu phiên đã kết
+thúc, participant reconnect vào membership cũ được gửi lại kết quả. Sau CONNECT
+hoặc RECONNECT, client gọi `GET_SESSION_STATE`; nếu đang ở phòng, client gọi tiếp
+`GET_AUCTION_STATE` để khôi phục phòng, giá, người dẫn đầu, trạng thái và thời
+gian còn lại. Vì vậy người JOIN muộn không phải chờ bid tiếp theo mới biết giá.
 
 Terminal 2:
 
@@ -111,40 +109,30 @@ socket:
 ./client --reconnect P001 <session-token>
 ```
 
-### Demo một phiên với hai client
+Trong phiên đã kết nối, các lệnh được hỗ trợ:
 
-1. Mở thêm một terminal và chạy `./client Bob`. Alice chọn **3** và nhập
-   `R001`. Người đầu tiên vào phòng trống trở thành chủ phòng.
-2. Bob chọn **3** và nhập `R001`. Alice thấy ID của Bob trong thông báo yêu
-   cầu hoặc khi chọn **2**. Alice chọn **10** để duyệt hoặc **11** để từ chối.
-   Bob có thể hủy yêu cầu bằng **4** nếu vẫn đang chờ.
-3. Ngưỡng mặc định là **2** người online, tính cả chủ phòng. Khi phòng đang
-   chờ, chủ phòng có thể đặt ngưỡng từ 2 đến 32 bằng **14**, xem số người
-   bằng **2** và chọn **12** để bắt đầu. Server gửi thông báo **ĐÃ BẮT ĐẦU**
-   cho thành viên trong phòng. Người xin vào muộn vẫn cần được duyệt.
-4. Chọn **6**, nhập mã phiên `A001` và giá từ `100.000`. Client hiện giá
-   mới và thời gian đã được đặt lại. Chọn **7** để xem số giây, giá và người
-   đang dẫn đầu. Chọn **15** để xem đồng hồ cập nhật từng giây rồi nhấn
-   Enter để về menu. Trong lúc một client theo dõi, hãy đặt giá từ client
-   kia để thấy đồng hồ nhảy về thời lượng mới. Cả hai mục xem đều dùng được
-   sau khi kết nối lại.
-5. Hết giờ, client hiện một khối **HẾT GIỜ** với người thắng và giá chốt,
-   hoặc báo chưa có giá hợp lệ. Thành viên có thể xem lại bằng **7**,
-   chọn **4** để rời phòng hoặc chờ chủ phòng chọn **13**. Phiên mới quay về
-   trạng thái chờ, giữ danh sách thành viên và dùng mã kế tiếp như `A002`.
-   Khi phòng đã hết phiên và mọi người đã rời, yêu cầu vào phòng tiếp theo
-   tạo lượt chờ mới.
+```text
+LIST_ROOMS
+exit
+```
 
-Nếu chủ phòng rời hoặc mất kết nối, một thành viên đã duyệt đang online sẽ
-tiếp quản theo thứ tự vào phòng. Việc ngắt kết nối vẫn giữ membership và giá
-hợp lệ đã đặt. Nếu phiên đã kết thúc và toàn bộ thành viên còn lại đều offline,
-server giữ chỗ mặc định **30 giây**. Reconnect kịp sẽ giữ phòng cũ và phát lại
-kết quả. Khi hết thời gian giữ chỗ, server thu hồi membership để người tiếp theo
-có thể vào và trở thành chủ phòng của lượt chờ mới. Thành viên cũ reconnect
-sau khi thu hồi sẽ nhận **KẾT QUẢ PHIÊN TRƯỚC** và có thể xin vào lại.
-Server lưu kết quả khi chốt phiên, nên người thắng reconnect sau khi chủ phòng
-mở phiên mới vẫn nhận được mã phiên cũ, người thắng và giá chốt. Mỗi participant
-có kết quả gần nhất được lưu và kết quả của lần thắng gần nhất trong RAM.
+Hoặc dùng menu tương tác:
+
+```text
+===== ONLINE AUCTION CLIENT =====
+1. List rooms
+3. Join room
+4. Leave room
+5. View room state
+6. Place bid
+7. View current room
+8. Reconnect help
+9. Exit
+```
+
+Khi join thành công, server trả `JOIN_RESULT` rồi `ROOM_STATE`. Client chỉ
+cập nhật room local sau khi nhận `OK|<room-id>`; server là nguồn dữ liệu
+authoritative.
 
 Server khởi tạo sẵn `R001|Demo Room` và `R002|Practice Room`. Mỗi phòng mới
 được cấp ID tăng dần; tên phòng trùng bị từ chối. Participant, token và phòng
@@ -217,11 +205,11 @@ không đáng tin cậy.
 | `CREATE_ROOM` | `0x07` | Tên phòng | `MSG_ERROR: CREATE_ROOM_NOT_ALLOWED` |
 | `CREATE_ROOM_RESULT` | `0x08` | — | Chỉ giữ mã protocol cũ; server không tạo phòng theo request client |
 | `JOIN_ROOM` | `0x09` | `<room-id>` | `JOIN_RESULT` |
-| `JOIN_RESULT` | `0x0A` | — | `OK\|<room-id>`, `PENDING\|<room-id>` hoặc `FAIL\|<reason>` |
+| `JOIN_RESULT` | `0x0A` | — | `OK|<room-id>` hoặc `FAIL|<reason>` |
 | `LEAVE_ROOM` | `0x0B` | `<room-id>` | `LEAVE_RESULT` |
 | `LEAVE_RESULT` | `0x0C` | — | `OK|<room-id>` hoặc `FAIL|<reason>` |
 | `GET_ROOM_STATE` | `0x0D` | `<room-id>` | `ROOM_STATE` |
-| `ROOM_STATE` | `0x0E` | — | `<room-id>\|<name>\|<WAITING/RUNNING/ENDED>\|<participant-list>\|<count>` |
+| `ROOM_STATE` | `0x0E` | — | `<room-id>\|<name>\|<OPEN/ENDED>\|<participant-list>\|<count>` |
 | `PLACE_BID` | `0x15` | `<room-id>\|<auction-id>\|<amount>` | `BID_RESULT` |
 | `BID_RESULT` | `0x16` | — | `OK\|<room-id>\|<amount>` hoặc `FAIL\|<reason>[\|<minimum>]` |
 | `BID_UPDATE` | `0x17` | — | `<room-id>\|<auction-id>\|<new-price>\|<leader-id>`; push `request_id=0` |
@@ -229,16 +217,9 @@ không đáng tin cậy.
 | `SESSION_STATE` | `0x19` | — | `OK\|<room-id>`; `<room-id>` là `-1` nếu chưa JOIN |
 | `GET_AUCTION_STATE` | `0x1A` | `<room-id>` | `AUCTION_STATE`; chỉ member của phòng |
 | `AUCTION_STATE` | `0x1B` | — | `<room-id>\|<auction-id>\|<status>\|<price>\|<leader>\|<remaining-ms>\|<starting-price>\|<min-increment>\|<bid-count>` |
-| `TIME_UPDATE` | `0x10` | — | `<room-id>\|<auction-id>\|<remaining-ms>` sau khi vào lại phòng đang đấu hoặc đặt giá thành công; push |
+| `TIME_UPDATE` | `0x10` | — | Snapshot `<room-id>\|<auction-id>\|<remaining-ms>` cho JOIN/RECONNECT; push `request_id=0` |
 | `TIME_WARNING` | `0x11` | — | Cảnh báo tại mốc 30 giây hoặc 10 giây; push `request_id=0` |
 | `AUCTION_RESULT` | `0x13` | — | `<room-id>\|<auction-id>\|SOLD\|<winner-id>\|<price>` hoặc `<room-id>\|<auction-id>\|NO_BID`; push `request_id=0` |
-| `GET_LOBBY_STATE` | `0x1C` | Rỗng, áp dụng cho phòng hiện tại | `LOBBY_STATE` |
-| `LOBBY_STATE` | `0x1D` | — | `<room>\|<auction>\|<status>\|<owner>\|<online>\|<members>\|<minimum>\|<capacity>\|<pending-ids>`. Danh sách chờ chỉ hiện cho chủ phòng. Có thể được push. |
-| `ROOM_CONTROL` | `0x1E` | `START`, `REOPEN`, `QUORUM\|<number>`, `APPROVE\|<id>` hoặc `REJECT\|<id>` | `ROOM_CONTROL_RESULT` hoặc `ERROR` |
-| `ROOM_CONTROL_RESULT` | `0x1F` | — | `OK` |
-| `JOIN_DECISION` | `0x20` | — | `<room>\|<APPROVED/REJECTED/CLOSED/PENDING>`; push tới người xin vào |
-| `AUCTION_STARTED` | `0x21` | — | `<room>\|<auction>\|<duration-ms>`; push khi chủ phòng bắt đầu |
-| `SAVED_AUCTION_RESULT` | `0x22` | — | Cùng payload với `AUCTION_RESULT`; push kết quả đã lưu khi reconnect, kể cả khi phòng đã mở phiên mới |
 | `ERROR` | `0x14` | — | Mã lỗi dạng text |
 
 Mọi response ứng với request đều echo đúng `request_id`; thông báo server chủ
@@ -265,7 +246,6 @@ Các mã lỗi chính gồm:
 - `ROOM_NOT_FOUND`
 - `ALREADY_IN_ROOM`
 - `ROOM_ENDED`
-- `ROOM_RECONNECT_GRACE`
 - `ROOM_FULL`
 - `NOT_IN_ROOM`
 - `ROOM_MISMATCH`
@@ -308,10 +288,10 @@ LF, và phải nằm trong giới hạn buffer được định nghĩa ở `auct
 - `JOIN_ROOM` xác định participant theo socket/session, không tin room hoặc
   participant ID do payload của client khai báo.
 - Room lưu `participant_ids[]`, `participant_count` và trạng thái `ended`.
-- Yêu cầu từ người vào sau trả `PENDING` và chỉ trở thành membership sau
-  khi chủ phòng duyệt. Mỗi participant có tối đa một yêu cầu chờ.
-- LEAVE xóa membership hoặc hủy yêu cầu đang chờ. Giá đã chấp nhận vẫn thuộc
-  lịch sử phiên khi người đặt giá rời phòng.
+- JOIN thành công cập nhật đồng thời room membership và
+  `participant.current_room_id`, rồi gửi `JOIN_RESULT` và `ROOM_STATE`.
+- LEAVE chỉ xóa membership; participant không bị xóa khỏi Participant Manager,
+  bid history chưa tồn tại ở G5 và room không tự kết thúc.
 - Disconnect không phải leave: membership và `current_room_id` được giữ. Khi
   reconnect, socket mới được gắn vào participant cũ. Token hợp lệ có thể thay
   thế socket cũ còn half-open; server tách socket cũ trước khi kích hoạt socket
@@ -320,8 +300,7 @@ LF, và phải nằm trong giới hạn buffer được định nghĩa ở `auct
 
 ## G6 - PLACE_BID / BID_UPDATE
 
-- Mỗi phòng có phiên đầu `A001` ở trạng thái `WAITING`. Chủ phòng chuyển
-  sang `RUNNING` khi đủ người và chủ động bắt đầu.
+- Mỗi room có một auction `A001` mặc định ở trạng thái `RUNNING`.
 - Giá khởi điểm là `100000`, bước giá tối thiểu là `10000`.
 - Bid phải là số nguyên dương `int64_t`, không nhận ký tự, dấu âm hoặc overflow.
 - Giá tối thiểu là starting price khi chưa có bid; sau đó là
@@ -344,22 +323,11 @@ LF, và phải nằm trong giới hạn buffer được định nghĩa ở `auct
 
 - Mỗi room có deadline monotonic độc lập; hết hạn được kiểm tra trong event loop
   và ngay trước khi xử lý bid, nên bid đến sau deadline luôn bị từ chối.
-- Server gửi `TIME_UPDATE` sau khi giá hợp lệ đặt lại timer, khi một yêu cầu
-  vào giữa phiên được duyệt và khi thành viên kết nối lại trong phiên.
-- Màn hình đếm ngược (**15**) lấy snapshot từ server rồi cập nhật từng giây
-  bằng đồng hồ monotonic của client. Client đồng bộ lại khi nhận
-  `AUCTION_STARTED` hoặc `TIME_UPDATE`. Đồng hồ hiển thị dựa vào thời điểm
-  nhận gói, nên có thể lệch do độ trễ mạng. Khi về 0, client chờ
-  `AUCTION_RESULT`. Server tiếp tục quyết định giá nào còn trong hạn.
-- Hai ngưỡng cảnh báo là 30 và 10 giây, tính từ deadline mới nhất. Nếu lần
-  kiểm tra đầu đã dưới cả hai ngưỡng, server gộp thành một thông báo.
-- Server phát một `AUCTION_RESULT` (`SOLD` hoặc `NO_BID`) khi hết hạn.
-  Ở `ENDED`, thành viên reconnect nhận lại kết quả. `REOPEN` chuyển sang
-  mã phiên mới ở `WAITING`. Server phát kết quả đã lưu của phiên trước riêng
-  với trạng thái của phiên mới khi thành viên reconnect.
-- Chỉ thu hồi chỗ tự động khi phiên đã chốt và tất cả thành viên còn lại
-  offline liên tục hết khoảng giữ chỗ. Một thành viên reconnect trong thời
-  gian này sẽ dừng đồng hồ giữ chỗ.
+- Server không push `TIME_UPDATE` theo chu kỳ; chỉ gửi snapshot khi JOIN/RECONNECT.
+- Server gửi tối đa một `TIME_WARNING` tại mốc 30 giây và một tại mốc 10 giây,
+  rồi phát một `AUCTION_RESULT` (`SOLD` hoặc `NO_BID`).
+- Room đã `ENDED` giữ nguyên kết quả trong RAM; member reconnect được phát lại
+  kết quả và có thể lấy snapshot với thời gian còn lại bằng `0`.
 
 ## G8 - kiểm thử và xử lý lỗi
 
@@ -367,3 +335,5 @@ LF, và phải nằm trong giới hạn buffer được định nghĩa ở `auct
   reconnect/session snapshot, late JOIN, access control và redaction của logger.
 - Server dùng input/output buffer riêng, giới hạn công việc mỗi vòng `poll()`,
   xử lý partial/coalesced frame và cách ly client gửi header sai hoặc bị treo.
+- Ngoài build cảnh báo chuẩn, mã đã được kiểm tra bằng GCC `-fanalyzer` và toàn
+  bộ test chạy với AddressSanitizer + UndefinedBehaviorSanitizer.
