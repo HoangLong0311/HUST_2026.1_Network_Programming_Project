@@ -43,6 +43,7 @@ static struct logger server_logger;
 static struct client_connection *active_clients;
 static size_t *active_client_count;
 static uint64_t auction_duration_ms = AUCTION_DEFAULT_DURATION_MS;
+static uint64_t room_reconnect_grace_ms = ROOM_DEFAULT_RECONNECT_GRACE_MS;
 
 static int monotonic_ms(uint64_t *value)
 {
@@ -247,6 +248,8 @@ static int send_room_list(int socket_fd, uint32_t request_id,
     return send_payload(socket_fd, MSG_ROOM_LIST, request_id, payload, used);
 }
 
+static const char *auction_status_text(const struct auction_room *room);
+
 static int send_room_state(int socket_fd, uint32_t request_id,
                            const struct auction_room *room)
 {
@@ -260,7 +263,7 @@ static int send_room_state(int socket_fd, uint32_t request_id,
     }
     written = snprintf(payload, sizeof(payload), "%s|%s|%s|",
                        room->id, room->name,
-                       room->ended ? "ENDED" : "OPEN");
+                       auction_status_text(room));
     if (written < 0 || (size_t)written >= sizeof(payload)) {
         return PROTOCOL_ERROR;
     }
@@ -462,6 +465,28 @@ static int handle_join_room(int socket_fd, const struct message *message,
                          "FAIL|INVALID_PARTICIPANT");
     }
 
+    room = auction_room_find(state, room_id);
+    if (room != NULL && strcmp(current_participant->current_room_id, NO_ROOM) == 0) {
+        char pending[ROOM_ID_CAPACITY + sizeof("PENDING|")];
+
+        if (room->ended && room->participant_count == 0U) {
+            (void)auction_room_reopen(room);
+        }
+        if (room->reconnect_grace_active) {
+            return send_join_failure(socket_fd, message->header.request_id,
+                                     current_participant, room_id,
+                                     "ROOM_RECONNECT_GRACE");
+        }
+        auction_room_select_owner(state, room);
+        if (!room->ended && room->owner_id[0] != '\0' &&
+            room->participant_count < MAX_PARTICIPANTS_PER_ROOM) {
+            (void)snprintf(current_participant->pending_room_id,
+                           sizeof(current_participant->pending_room_id), "%s", room_id);
+            (void)snprintf(pending, sizeof(pending), "PENDING|%s", room_id);
+            return send_text(socket_fd, MSG_JOIN_RESULT, message->header.request_id, pending);
+        }
+    }
+
     result = auction_room_join(state, current_participant, room_id);
     switch (result) {
     case STATE_NOT_FOUND:
@@ -499,6 +524,7 @@ static int handle_join_room(int socket_fd, const struct message *message,
     if (room == NULL) {
         return PROTOCOL_ERROR;
     }
+    auction_room_select_owner(state, room);
     {
         char joined_payload[ROOM_ID_CAPACITY + 3U];
         int written = snprintf(joined_payload, sizeof(joined_payload),
@@ -539,7 +565,12 @@ static int handle_leave_room(int socket_fd, const struct message *message,
                          "FAIL|INVALID_PARTICIPANT");
     }
 
-    result = auction_room_leave(state, current_participant, room_id);
+    if (strcmp(current_participant->pending_room_id, room_id) == 0) {
+        current_participant->pending_room_id[0] = '\0';
+        result = STATE_OK;
+    } else {
+        result = auction_room_leave(state, current_participant, room_id);
+    }
     switch (result) {
     case STATE_NOT_IN_ROOM:
         {
@@ -580,7 +611,7 @@ static int handle_leave_room(int socket_fd, const struct message *message,
 
     {
         char left_payload[ROOM_ID_CAPACITY + 3U];
-        const struct auction_room *room;
+        struct auction_room *room;
         int written = snprintf(left_payload, sizeof(left_payload),
                                "OK|%s", room_id);
         if (written < 0 || (size_t)written >= sizeof(left_payload)) {
@@ -596,8 +627,9 @@ static int handle_leave_room(int socket_fd, const struct message *message,
                            current_participant->id, room_id);
             logger_event(&server_logger, "INFO", event);
         }
-        room = auction_room_find_const(state, room_id);
+        room = auction_room_find(state, room_id);
         if (room != NULL) {
+            auction_room_select_owner(state, room);
             return send_room_state(socket_fd, message->header.request_id, room);
         }
     }
@@ -638,7 +670,45 @@ static void broadcast_room_event(const struct auction_room *room, uint8_t type,
     }
 }
 
+static struct client_connection *connection_for(const struct participant *participant,
+                                                struct client_connection *clients,
+                                                size_t client_count)
+{
+    for (size_t index = 0; index < client_count; index++) {
+        if (clients[index].participant == participant && !clients[index].input_closed &&
+            !clients[index].output_failed) {
+            return &clients[index];
+        }
+    }
+    return NULL;
+}
+
+static void send_join_decision(const struct auction_room *room,
+                               const struct participant *participant, const char *decision,
+                               struct client_connection *clients, size_t client_count)
+{
+    struct client_connection *client = connection_for(participant, clients, client_count);
+    char payload[ROOM_ID_CAPACITY + 16U];
+    if (client != NULL) {
+        (void)snprintf(payload, sizeof(payload), "%s|%s", room->id, decision);
+        (void)send_text(client->socket_fd, MSG_JOIN_DECISION, 0, payload);
+    }
+}
+
+static void format_auction_result(char *payload, size_t capacity,
+                                  const char *room, const char *auction,
+                                  const char *winner, int64_t price)
+{
+    if (winner[0] != '\0') {
+        (void)snprintf(payload, capacity, "%s|%s|SOLD|%s|%" PRId64,
+                       room, auction, winner, price);
+    } else {
+        (void)snprintf(payload, capacity, "%s|%s|NO_BID", room, auction);
+    }
+}
+
 static void process_room_timer(struct auction_room *room, uint64_t now,
+                               struct auction_state *state,
                                struct client_connection *clients,
                                size_t client_count)
 {
@@ -648,32 +718,28 @@ static void process_room_timer(struct auction_room *room, uint64_t now,
     if (!room->timer_active) {
         return;
     }
-    if (auction_room_expire(room, now)) {
-        if (room->has_bid) {
-            (void)snprintf(payload, sizeof(payload), "%s|%s|SOLD|%s|%" PRId64,
-                           room->id, room->auction_id,
-                           room->highest_bidder_id, room->current_price);
-        } else {
-            (void)snprintf(payload, sizeof(payload), "%s|%s|NO_BID",
-                           room->id, room->auction_id);
-        }
+    if (auction_room_expire(state, room, now)) {
+        format_auction_result(payload, sizeof(payload), room->id, room->auction_id,
+                              room->highest_bidder_id, room->current_price);
         broadcast_room_event(room, MSG_AUCTION_RESULT, payload,
                              clients, client_count);
+        for (size_t index = 0; index < state->participant_count; index++) {
+            struct participant *waiting = &state->participants[index];
+            if (strcmp(waiting->pending_room_id, room->id) == 0) {
+                waiting->pending_room_id[0] = '\0';
+                send_join_decision(room, waiting, "CLOSED", clients, client_count);
+            }
+        }
         return;
     }
     remaining = auction_room_remaining_ms(room, now);
-    if (!room->warning_30_sent && remaining <= 30000U) {
-        (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
-                       room->id, room->auction_id,
-                       (remaining + 999U) / 1000U);
-        broadcast_room_event(room, MSG_TIME_WARNING, payload, clients, client_count);
-        room->warning_30_sent = true;
-    }
-    if (!room->warning_10_sent && remaining <= 10000U) {
+    if ((!room->warning_30_sent && remaining <= 30000U) ||
+        (!room->warning_10_sent && remaining <= 10000U)) {
         (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
                        room->id, room->auction_id, (remaining + 999U) / 1000U);
         broadcast_room_event(room, MSG_TIME_WARNING, payload, clients, client_count);
-        room->warning_10_sent = true;
+        room->warning_30_sent = true;
+        room->warning_10_sent = remaining <= 10000U;
     }
 }
 
@@ -683,7 +749,14 @@ static void process_timers(struct auction_state *state, uint64_t now,
 {
     size_t index;
     for (index = 0; index < state->room_count; index++) {
-        process_room_timer(&state->rooms[index], now, clients, client_count);
+        struct auction_room *room = &state->rooms[index];
+        process_room_timer(room, now, state, clients, client_count);
+        if (auction_room_release_offline_members(state, room, now, room_reconnect_grace_ms)) {
+            char event[96];
+            (void)snprintf(event, sizeof(event),
+                           "[ROOM RELEASED] %s %s reconnect grace expired", room->id, room->auction_id);
+            logger_event(&server_logger, "INFO", event);
+        }
     }
 }
 
@@ -700,36 +773,193 @@ static void send_timer_snapshot(struct client_connection *client,
         return;
     }
     if (room->ended) {
-        if (room->has_bid) {
-            (void)snprintf(payload, sizeof(payload), "%s|%s|SOLD|%s|%" PRId64,
-                           room->id, room->auction_id, room->highest_bidder_id,
-                           room->current_price);
-        } else {
-            (void)snprintf(payload, sizeof(payload), "%s|%s|NO_BID",
-                           room->id, room->auction_id);
-        }
+        format_auction_result(payload, sizeof(payload), room->id, room->auction_id,
+                              room->highest_bidder_id, room->current_price);
         (void)send_text(client->socket_fd, MSG_AUCTION_RESULT, 0, payload);
     } else if (room->timer_active) {
         remaining = auction_room_remaining_ms(room, now);
         (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
                        room->id, room->auction_id, remaining);
         (void)send_text(client->socket_fd, MSG_TIME_UPDATE, 0, payload);
-        if (remaining <= 30000U) {
-            (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
-                           room->id, room->auction_id, (remaining + 999U) / 1000U);
-            (void)send_text(client->socket_fd, MSG_TIME_WARNING, 0, payload);
-        }
     }
 }
 
+static void send_previous_result(int socket_fd, const struct saved_auction_result *result,
+                                 const struct auction_room *current_room)
+{
+    char payload[128];
+
+    if (result->room_id[0] == '\0' ||
+        (current_room != NULL && current_room->ended &&
+         strcmp(result->room_id, current_room->id) == 0 &&
+         strcmp(result->auction_id, current_room->auction_id) == 0)) {
+        return;
+    }
+    format_auction_result(payload, sizeof(payload), result->room_id, result->auction_id,
+                          result->winner_id, result->price);
+    (void)send_text(socket_fd, MSG_SAVED_AUCTION_RESULT, 0, payload);
+}
+
+static int send_lobby_state(int socket_fd, uint32_t request_id,
+                            const struct auction_state *state,
+                            const struct auction_room *room, bool show_requests)
+{
+    char payload[PROTOCOL_MAX_PAYLOAD];
+    int written = snprintf(payload, sizeof(payload),
+                           "%s|%s|%s|%s|%zu|%zu|%u|%u|",
+                           room->id, room->auction_id, auction_status_text(room),
+                           room->owner_id[0] ? room->owner_id : NO_ROOM,
+                           auction_room_online_count(state, room), room->participant_count,
+                           room->online_quorum, MAX_PARTICIPANTS_PER_ROOM);
+    size_t used;
+    bool first = true;
+
+    if (written < 0 || (size_t)written >= sizeof(payload)) {
+        return PROTOCOL_ERROR;
+    }
+    used = (size_t)written;
+    if (show_requests) {
+        for (size_t index = 0; index < state->participant_count; index++) {
+            const struct participant *waiting = &state->participants[index];
+            if (strcmp(waiting->pending_room_id, room->id) != 0) {
+                continue;
+            }
+            written = snprintf(payload + used, sizeof(payload) - used,
+                               "%s%s", first ? "" : ",", waiting->id);
+            if (written < 0 || (size_t)written >= sizeof(payload) - used) {
+                return PROTOCOL_ERROR;
+            }
+            used += (size_t)written;
+            first = false;
+        }
+    }
+    if (first) {
+        payload[used++] = '-';
+    }
+    return send_payload(socket_fd, MSG_LOBBY_STATE, request_id, payload, used);
+}
+
+static int handle_room_control(struct client_connection *client,
+                               const struct message *message, struct auction_state *state,
+                               struct client_connection *clients, size_t client_count,
+                               uint64_t now)
+{
+    uint32_t id = message->header.request_id;
+    struct participant *actor = client->participant;
+    struct auction_room *room;
+    char action[32];
+    char *target_id;
+    struct participant *target;
+    char payload[64];
+    int response;
+
+    if (actor == NULL) {
+        return send_error(client->socket_fd, id, "NOT_CONNECTED");
+    }
+    room = auction_room_find(state, actor->current_room_id);
+    if (room == NULL) {
+        return send_error(client->socket_fd, id, "NOT_IN_ROOM");
+    }
+    auction_room_select_owner(state, room);
+    if (message->header.type == MSG_GET_LOBBY_STATE) {
+        if (message->header.payload_length != 0U) {
+            return send_error(client->socket_fd, id, "UNEXPECTED_PAYLOAD");
+        }
+        return send_lobby_state(client->socket_fd, id, state, room,
+                                strcmp(room->owner_id, actor->id) == 0);
+    }
+    if (strcmp(room->owner_id, actor->id) != 0) {
+        return send_error(client->socket_fd, id, "NOT_ROOM_OWNER");
+    }
+    if (payload_to_text(message, action, sizeof(action), 0, 1) != 0) {
+        return send_error(client->socket_fd, id, "INVALID_ROOM_ACTION");
+    }
+    if (strcmp(action, "START") == 0) {
+        if (room->auction_status != AUCTION_WAITING) {
+            return send_error(client->socket_fd, id, "ROOM_NOT_WAITING");
+        }
+        if (auction_room_online_count(state, room) < room->online_quorum) {
+            return send_error(client->socket_fd, id, "NOT_ENOUGH_PARTICIPANTS");
+        }
+        if (!auction_room_timer_start(room, now, auction_duration_ms)) {
+            return send_error(client->socket_fd, id, "INTERNAL_ERROR");
+        }
+        response = send_text(client->socket_fd, MSG_ROOM_CONTROL_RESULT, id, "OK");
+        (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
+                       room->id, room->auction_id, auction_duration_ms);
+        broadcast_room_event(room, MSG_AUCTION_STARTED, payload, clients, client_count);
+        return response;
+    }
+    if (strcmp(action, "REOPEN") == 0) {
+        if (!auction_room_reopen(room)) {
+            return send_error(client->socket_fd, id, "ROOM_CANNOT_REOPEN");
+        }
+        response = send_text(client->socket_fd, MSG_ROOM_CONTROL_RESULT, id, "OK");
+        for (size_t index = 0; index < client_count; index++) {
+            struct client_connection *member = &clients[index];
+            if (member->participant != NULL && !member->input_closed &&
+                strcmp(member->participant->current_room_id, room->id) == 0) {
+                (void)send_lobby_state(member->socket_fd, 0, state, room, false);
+            }
+        }
+        return response;
+    }
+
+    target_id = strchr(action, '|');
+    if (target_id == NULL) {
+        return send_error(client->socket_fd, id, "INVALID_ROOM_ACTION");
+    }
+    *target_id++ = '\0';
+    if (strcmp(action, "QUORUM") == 0) {
+        unsigned long quorum;
+        if (room->auction_status != AUCTION_WAITING) {
+            return send_error(client->socket_fd, id, "ROOM_NOT_WAITING");
+        }
+        if (target_id[0] == '\0' || target_id[strspn(target_id, "0123456789")] != '\0') {
+            return send_error(client->socket_fd, id, "INVALID_QUORUM");
+        }
+        quorum = strtoul(target_id, NULL, 10);
+        if (quorum < 2U || quorum > MAX_PARTICIPANTS_PER_ROOM) {
+            return send_error(client->socket_fd, id, "INVALID_QUORUM");
+        }
+        room->online_quorum = (unsigned int)quorum;
+        return send_text(client->socket_fd, MSG_ROOM_CONTROL_RESULT, id, "OK");
+    }
+    if (strcmp(action, "APPROVE") != 0 && strcmp(action, "REJECT") != 0) {
+        return send_error(client->socket_fd, id, "INVALID_ROOM_ACTION");
+    }
+    target = find_participant(state, target_id);
+    if (target == NULL || strcmp(target->pending_room_id, room->id) != 0) {
+        return send_error(client->socket_fd, id, "JOIN_REQUEST_NOT_FOUND");
+    }
+    if (strcmp(action, "APPROVE") == 0) {
+        if (!target->connected) {
+            return send_error(client->socket_fd, id, "PARTICIPANT_OFFLINE");
+        }
+        if (auction_room_join(state, target, room->id) != STATE_OK) {
+            return send_error(client->socket_fd, id, "JOIN_APPROVAL_FAILED");
+        }
+        send_join_decision(room, target, "APPROVED", clients, client_count);
+        {
+            struct client_connection *joined = connection_for(target, clients, client_count);
+            if (joined != NULL) {
+                (void)send_auction_state(joined->socket_fd, 0, room, now);
+                send_timer_snapshot(joined, state, now);
+            }
+        }
+    } else {
+        target->pending_room_id[0] = '\0';
+        send_join_decision(room, target, "REJECTED", clients, client_count);
+    }
+    return send_text(client->socket_fd, MSG_ROOM_CONTROL_RESULT, id, "OK");
+}
+
 static void broadcast_bid_update(struct auction_room *room,
-                                 const struct auction_state *state,
                                  struct client_connection *clients,
                                  size_t client_count)
 {
     char payload[PROTOCOL_MAX_PAYLOAD];
     int written;
-    size_t index;
 
     written = snprintf(payload, sizeof(payload), "%s|%s|%" PRId64 "|%s",
                        room->id, room->auction_id, room->current_price,
@@ -739,23 +969,7 @@ static void broadcast_bid_update(struct auction_room *room,
                      "[BID UPDATE] failed to format broadcast");
         return;
     }
-    for (index = 0; index < client_count; index++) {
-        struct client_connection *client = &clients[index];
-
-        if (client->socket_fd < 0 || client->participant == NULL ||
-            !client->participant->connected ||
-            strcmp(client->participant->current_room_id, room->id) != 0 ||
-            !participant_in_room(room, client->participant->id)) {
-            continue;
-        }
-        if (send_payload(client->socket_fd, MSG_BID_UPDATE, 0,
-                         payload, (size_t)written) != PROTOCOL_OK) {
-            logger_event(&server_logger, "ERROR",
-                         "[BID UPDATE] send failed");
-        }
-    }
-
-    (void)state;
+    broadcast_room_event(room, MSG_BID_UPDATE, payload, clients, client_count);
 }
 
 static int handle_place_bid(int socket_fd, const struct message *message,
@@ -866,11 +1080,11 @@ static int handle_place_bid(int socket_fd, const struct message *message,
                          "FAIL|INVALID_AMOUNT");
     }
 
-    if (monotonic_ms(&now) != 0) {
+    if (monotonic_ms(&now) != 0 || now > UINT64_MAX - auction_duration_ms) {
         return send_text(socket_fd, MSG_BID_RESULT,
                          message->header.request_id, "FAIL|SERVER_ERROR");
     }
-    process_room_timer(room, now, clients, client_count);
+    process_room_timer(room, now, state, clients, client_count);
     bid_result = auction_place_bid(room, participant->id, amount, &minimum);
     if (bid_result == AUCTION_BID_PRICE_TOO_LOW) {
         char payload[128];
@@ -905,6 +1119,7 @@ static int handle_place_bid(int socket_fd, const struct message *message,
                          "FAIL|SERVER_ERROR");
     }
 
+    (void)auction_room_timer_reset(room, now, auction_duration_ms);
     {
         char payload[128];
         char event[160];
@@ -917,7 +1132,10 @@ static int handle_place_bid(int socket_fd, const struct message *message,
                        "[BID] %s bid %" PRId64 " in %s accepted",
                        participant->id, amount, room_id);
         logger_event(&server_logger, "INFO", event);
-        broadcast_bid_update(room, state, clients, client_count);
+        broadcast_bid_update(room, clients, client_count);
+        (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
+                       room_id, auction_id, auction_duration_ms);
+        broadcast_room_event(room, MSG_TIME_UPDATE, payload, clients, client_count);
         (void)snprintf(event, sizeof(event),
                        "[BID UPDATE] %s new_price=%" PRId64 " leader=%s",
                        room_id, amount, participant->id);
@@ -955,14 +1173,33 @@ static int process_message(struct client_connection *client,
         response_result = handle_connect(client->socket_fd, message, state,
                                          &client->participant);
         break;
-    case MSG_RECONNECT:
+    case MSG_RECONNECT: {
+        bool needs_auth = client->participant == NULL;
         response_result = handle_reconnect(client->socket_fd, message, state,
                                            &client->participant,
                                            clients, client_count);
-        if (response_result == PROTOCOL_OK && client->participant != NULL) {
+        if (needs_auth && response_result == PROTOCOL_OK && client->participant != NULL) {
+            struct auction_room *room = auction_room_find(
+                state, client->participant->current_room_id);
+            const struct saved_auction_result *saved = &client->participant->saved_result;
+            const struct saved_auction_result *last_win = &client->participant->last_win;
+            if (room != NULL) {
+                auction_room_select_owner(state, room);
+                room->reconnect_grace_active = false;
+            }
+            if (strcmp(saved->room_id, last_win->room_id) != 0 ||
+                strcmp(saved->auction_id, last_win->auction_id) != 0) {
+                send_previous_result(client->socket_fd, last_win, room);
+            }
+            send_previous_result(client->socket_fd, saved, room);
+            room = auction_room_find(state, client->participant->pending_room_id);
+            if (room != NULL) {
+                send_join_decision(room, client->participant, "PENDING", clients, client_count);
+            }
             send_timer_snapshot(client, state, now);
         }
         break;
+    }
     case MSG_LIST_ROOMS:
         if (client->participant == NULL) {
             response_result = send_error(client->socket_fd,
@@ -990,6 +1227,22 @@ static int process_message(struct client_connection *client,
             memcmp(message->payload, client->participant->current_room_id,
                    message->header.payload_length) == 0) {
             send_timer_snapshot(client, state, now);
+        }
+        if (response_result == PROTOCOL_OK && client->participant != NULL &&
+            client->participant->pending_room_id[0] != '\0' &&
+            message->header.payload_length == strlen(client->participant->pending_room_id) &&
+            memcmp(message->payload, client->participant->pending_room_id,
+                   message->header.payload_length) == 0) {
+            const struct auction_room *room = auction_room_find_const(
+                state, client->participant->pending_room_id);
+            if (room != NULL) {
+                struct participant *owner = find_participant(state, room->owner_id);
+                struct client_connection *host =
+                    owner != NULL ? connection_for(owner, clients, client_count) : NULL;
+                if (host != NULL) {
+                    (void)send_lobby_state(host->socket_fd, 0, state, room, true);
+                }
+            }
         }
         break;
     case MSG_LEAVE_ROOM:
@@ -1078,6 +1331,11 @@ static int process_message(struct client_connection *client,
         response_result = handle_place_bid(client->socket_fd, message, state,
                                            client->participant,
                                            clients, client_count);
+        break;
+    case MSG_GET_LOBBY_STATE:
+    case MSG_ROOM_CONTROL:
+        response_result = handle_room_control(client, message, state, clients,
+                                              client_count, now);
         break;
     default:
         response_result = send_error(client->socket_fd,
@@ -1206,7 +1464,7 @@ static int write_client(struct client_connection *client)
     return 0;
 }
 
-static void close_client(struct client_connection *client)
+static void close_client(struct client_connection *client, struct auction_state *state)
 {
     if (client->participant != NULL) {
         char event[160];
@@ -1220,6 +1478,13 @@ static void close_client(struct client_connection *client)
         close(client->socket_fd);
     }
     participant_disconnect(client->participant);
+    if (client->participant != NULL) {
+        struct auction_room *room = auction_room_find(
+            state, client->participant->current_room_id);
+        if (room != NULL) {
+            auction_room_select_owner(state, room);
+        }
+    }
     client->socket_fd = -1;
     client->input_length = 0;
     client->input_started_ms = 0;
@@ -1281,9 +1546,10 @@ int main(int argc, char *argv[])
     struct auction_state state;
     struct sockaddr_in server_address;
 
-    if (argc > 3 || (argc >= 2 && parse_port(argv[1], &server_port) != 0) ||
-        (argc == 3 && parse_duration(argv[2], &auction_duration_ms) != 0)) {
-        fprintf(stderr, "Su dung: %s [port [duration_ms]]\n", argv[0]);
+    if (argc > 4 || (argc >= 2 && parse_port(argv[1], &server_port) != 0) ||
+        (argc >= 3 && parse_duration(argv[2], &auction_duration_ms) != 0) ||
+        (argc == 4 && parse_duration(argv[3], &room_reconnect_grace_ms) != 0)) {
+        fprintf(stderr, "Su dung: %s [port [duration_ms [reconnect_grace_ms]]]\n", argv[0]);
         return EXIT_FAILURE;
     }
 
@@ -1342,25 +1608,6 @@ int main(int argc, char *argv[])
         server_port = ntohs(server_address.sin_port);
     }
 
-    {
-        uint64_t now;
-        size_t index;
-        if (monotonic_ms(&now) != 0) {
-            perror("clock_gettime");
-            close(server_fd);
-            logger_close(&server_logger);
-            return EXIT_FAILURE;
-        }
-        for (index = 0; index < state.room_count; index++) {
-            if (!auction_room_timer_start(&state.rooms[index], now,
-                                          auction_duration_ms)) {
-                fprintf(stderr, "Cannot start auction timer\n");
-                close(server_fd);
-                logger_close(&server_logger);
-                return EXIT_FAILURE;
-            }
-        }
-    }
     printf("Server dang lang nghe tai port %u...\n", (unsigned int)server_port);
     fflush(stdout);
     for (;;) {
@@ -1440,7 +1687,7 @@ int main(int argc, char *argv[])
                 drop = 1;
             }
             if (drop) {
-                close_client(client);
+                close_client(client, &state);
                 clients[client_index] = clients[client_count - 1U];
                 client_count--;
             }
@@ -1484,7 +1731,7 @@ int main(int argc, char *argv[])
     }
 
     while (client_count > 0) {
-        close_client(&clients[client_count - 1U]);
+        close_client(&clients[client_count - 1U], &state);
         client_count--;
     }
     close(server_fd);

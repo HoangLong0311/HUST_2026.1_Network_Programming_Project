@@ -103,7 +103,10 @@ static int receive_response(int socket_fd, uint32_t request_id,
         if (recv_message(socket_fd, &message) != PROTOCOL_OK) return 0;
     } while (message.header.request_id == 0U &&
              (message.header.type == MSG_TIME_UPDATE ||
-              message.header.type == MSG_TIME_WARNING));
+              message.header.type == MSG_TIME_WARNING ||
+              message.header.type == MSG_AUCTION_STARTED ||
+              message.header.type == MSG_LOBBY_STATE) &&
+             (request_id != 0U || message.header.type != expected_type));
     if (message.header.request_id != request_id ||
         message.header.type != expected_type ||
         message.header.payload_length >= RESPONSE_CAPACITY) {
@@ -122,7 +125,9 @@ static int receive_push(int socket_fd, char response[RESPONSE_CAPACITY])
         if (recv_message(socket_fd, &message) != PROTOCOL_OK) return 0;
     } while (message.header.request_id == 0U &&
              (message.header.type == MSG_TIME_UPDATE ||
-              message.header.type == MSG_TIME_WARNING));
+              message.header.type == MSG_TIME_WARNING ||
+              message.header.type == MSG_AUCTION_STARTED ||
+              message.header.type == MSG_LOBBY_STATE));
     if (message.header.request_id != 0U ||
         message.header.type != MSG_BID_UPDATE ||
         message.header.payload_length >= RESPONSE_CAPACITY) {
@@ -331,13 +336,64 @@ int main(void)
     CHECK(receive_response(socket_fd, 11U, MSG_JOIN_RESULT, response));
     CHECK(strcmp(response, "OK|R001") == 0);
     CHECK(receive_response(socket_fd, 11U, MSG_ROOM_STATE, response));
-    CHECK(strstr(response, "R001|Demo Room|OPEN|P001|1") != NULL);
+    CHECK(strstr(response, "R001|Demo Room|WAITING|P001|1") != NULL);
     CHECK(send_request(socket_fd, MSG_GET_SESSION_STATE, 104U, NULL));
     CHECK(receive_response(socket_fd, 104U, MSG_SESSION_STATE, response));
     CHECK(strcmp(response, "OK|R001") == 0);
     CHECK(send_request(socket_fd, MSG_GET_AUCTION_STATE, 105U, "R002"));
     CHECK(receive_response(socket_fd, 105U, MSG_ERROR, response));
     CHECK(strcmp(response, "ROOM_MISMATCH") == 0);
+
+    CHECK(send_request(socket_fd, MSG_PLACE_BID, 33U, "R001|A001|100000"));
+    CHECK(receive_response(socket_fd, 33U, MSG_BID_RESULT, response));
+    CHECK(strcmp(response, "FAIL|AUCTION_NOT_ACTIVE") == 0);
+    CHECK(send_request(socket_fd, MSG_ROOM_CONTROL, 34U, "START"));
+    CHECK(receive_response(socket_fd, 34U, MSG_ERROR, response));
+    CHECK(strcmp(response, "NOT_ENOUGH_PARTICIPANTS") == 0);
+    CHECK(send_request(socket_fd, MSG_ROOM_CONTROL, 35U, "QUORUM|33"));
+    CHECK(receive_response(socket_fd, 35U, MSG_ERROR, response));
+    CHECK(strcmp(response, "INVALID_QUORUM") == 0);
+    CHECK(send_request(socket_fd, MSG_ROOM_CONTROL, 36U, "QUORUM|3"));
+    CHECK(receive_response(socket_fd, 36U, MSG_ROOM_CONTROL_RESULT, response));
+
+    second_socket = connect_to_server(test_port, server_process);
+    CHECK(second_socket >= 0);
+    CHECK(send_request(second_socket, MSG_CONNECT, 16U, "Bob"));
+    CHECK(receive_response(second_socket, 16U, MSG_CONNECT_RESULT, response));
+    CHECK(send_request(second_socket, MSG_JOIN_ROOM, 17U, "R001"));
+    CHECK(receive_response(second_socket, 17U, MSG_JOIN_RESULT, response));
+    CHECK(strcmp(response, "PENDING|R001") == 0);
+    CHECK(send_request(second_socket, MSG_GET_SESSION_STATE, 107U, NULL));
+    CHECK(receive_response(second_socket, 107U, MSG_SESSION_STATE, response));
+    CHECK(strcmp(response, "OK|-1") == 0);
+    CHECK(send_request(socket_fd, MSG_GET_LOBBY_STATE, 37U, NULL));
+    CHECK(receive_response(socket_fd, 37U, MSG_LOBBY_STATE, response));
+    CHECK(strcmp(response, "R001|A001|WAITING|P001|1|1|3|32|P002") == 0);
+    CHECK(send_request(socket_fd, MSG_ROOM_CONTROL, 38U, "REJECT|P002"));
+    CHECK(receive_response(socket_fd, 38U, MSG_ROOM_CONTROL_RESULT, response));
+    CHECK(receive_response(second_socket, 0U, MSG_JOIN_DECISION, response));
+    CHECK(strcmp(response, "R001|REJECTED") == 0);
+    CHECK(send_request(second_socket, MSG_JOIN_ROOM, 39U, "R001"));
+    CHECK(receive_response(second_socket, 39U, MSG_JOIN_RESULT, response));
+    CHECK(strcmp(response, "PENDING|R001") == 0);
+    CHECK(send_request(socket_fd, MSG_ROOM_CONTROL, 40U, "APPROVE|P002"));
+    CHECK(receive_response(socket_fd, 40U, MSG_ROOM_CONTROL_RESULT, response));
+    CHECK(receive_response(second_socket, 0U, MSG_JOIN_DECISION, response));
+    CHECK(strcmp(response, "R001|APPROVED") == 0);
+    CHECK(receive_response(second_socket, 0U, MSG_AUCTION_STATE, response));
+    CHECK(strstr(response, "R001|A001|WAITING|0|-1|0|") != NULL);
+    CHECK(send_request(second_socket, MSG_ROOM_CONTROL, 41U, "START"));
+    CHECK(receive_response(second_socket, 41U, MSG_ERROR, response));
+    CHECK(strcmp(response, "NOT_ROOM_OWNER") == 0);
+    CHECK(send_request(socket_fd, MSG_ROOM_CONTROL, 42U, "START"));
+    CHECK(receive_response(socket_fd, 42U, MSG_ERROR, response));
+    CHECK(strcmp(response, "NOT_ENOUGH_PARTICIPANTS") == 0);
+    CHECK(send_request(socket_fd, MSG_ROOM_CONTROL, 43U, "QUORUM|2"));
+    CHECK(receive_response(socket_fd, 43U, MSG_ROOM_CONTROL_RESULT, response));
+    CHECK(send_request(socket_fd, MSG_ROOM_CONTROL, 44U, "START"));
+    CHECK(receive_response(socket_fd, 44U, MSG_ROOM_CONTROL_RESULT, response));
+    CHECK(receive_response(second_socket, 0U, MSG_AUCTION_STARTED, response));
+    CHECK(strcmp(response, "R001|A001|180000") == 0);
 
     /* An amount whose first 63 characters form 100000 must not be truncated
        into an accepted bid when a trailing invalid character is present. */
@@ -360,6 +416,8 @@ int main(void)
     CHECK(strcmp(response, "OK|R001|100000") == 0);
     CHECK(receive_push(socket_fd, response));
     CHECK(strcmp(response, "R001|A001|100000|P001") == 0);
+    CHECK(receive_push(second_socket, response));
+    CHECK(strcmp(response, "R001|A001|100000|P001") == 0);
     CHECK(send_request(socket_fd, MSG_GET_AUCTION_STATE, 106U, "R001"));
     CHECK(receive_response(socket_fd, 106U, MSG_AUCTION_STATE, response));
     CHECK(strncmp(response, "R001|A001|RUNNING|100000|P001|",
@@ -381,28 +439,18 @@ int main(void)
 
     CHECK(send_request(socket_fd, MSG_GET_ROOM_STATE, 14U, "R001"));
     CHECK(receive_response(socket_fd, 14U, MSG_ROOM_STATE, response));
-    CHECK(strstr(response, "P001|1") != NULL);
+    CHECK(strstr(response, "P001,P002|2") != NULL);
 
     CHECK(send_request(socket_fd, MSG_LEAVE_ROOM, 15U, "R001"));
     CHECK(receive_response(socket_fd, 15U, MSG_LEAVE_RESULT, response));
     CHECK(strcmp(response, "OK|R001") == 0);
     CHECK(receive_response(socket_fd, 15U, MSG_ROOM_STATE, response));
-    CHECK(strstr(response, "R001|Demo Room|OPEN||0") != NULL);
+    CHECK(strstr(response, "R001|Demo Room|RUNNING|P002|1") != NULL);
 
-    second_socket = connect_to_server(test_port, server_process);
-    CHECK(second_socket >= 0);
-    CHECK(send_request(second_socket, MSG_CONNECT, 16U, "Bob"));
-    CHECK(receive_response(second_socket, 16U, MSG_CONNECT_RESULT, response));
-    CHECK(send_request(second_socket, MSG_GET_AUCTION_STATE, 107U, "R001"));
-    CHECK(receive_response(second_socket, 107U, MSG_ERROR, response));
-    CHECK(strcmp(response, "NOT_IN_ROOM") == 0);
-    CHECK(send_request(second_socket, MSG_JOIN_ROOM, 17U, "R001"));
-    CHECK(receive_response(second_socket, 17U, MSG_JOIN_RESULT, response));
-    CHECK(strcmp(response, "OK|R001") == 0);
-    CHECK(receive_response(second_socket, 17U, MSG_ROOM_STATE, response));
-    CHECK(strstr(response, "P002") != NULL);
-    /* A late joiner receives an authoritative snapshot of the G6 bid state,
-       instead of waiting for the next BID_UPDATE. */
+    /* Bob inherits ownership when Alice explicitly leaves. */
+    CHECK(send_request(second_socket, MSG_GET_LOBBY_STATE, 45U, NULL));
+    CHECK(receive_response(second_socket, 45U, MSG_LOBBY_STATE, response));
+    CHECK(strcmp(response, "R001|A001|RUNNING|P002|1|1|2|32|-") == 0);
     CHECK(send_request(second_socket, MSG_GET_AUCTION_STATE, 108U, "R001"));
     CHECK(receive_response(second_socket, 108U, MSG_AUCTION_STATE, response));
     CHECK(strncmp(response, "R001|A001|RUNNING|100000|P001|",
@@ -428,8 +476,13 @@ int main(void)
 
     CHECK(send_request(socket_fd, MSG_JOIN_ROOM, 20U, "R002"));
     CHECK(receive_response(socket_fd, 20U, MSG_JOIN_RESULT, response));
-    CHECK(strcmp(response, "OK|R002") == 0);
-    CHECK(receive_response(socket_fd, 20U, MSG_ROOM_STATE, response));
+    CHECK(strcmp(response, "PENDING|R002") == 0);
+    CHECK(send_request(third_socket, MSG_ROOM_CONTROL, 46U, "APPROVE|P001"));
+    CHECK(receive_response(third_socket, 46U, MSG_ROOM_CONTROL_RESULT, response));
+    CHECK(receive_response(socket_fd, 0U, MSG_JOIN_DECISION, response));
+    CHECK(strcmp(response, "R002|APPROVED") == 0);
+    CHECK(receive_response(socket_fd, 0U, MSG_AUCTION_STATE, response));
+    CHECK(strstr(response, "R002|A001|WAITING|0|-1|0|") != NULL);
     CHECK(send_request(socket_fd, MSG_JOIN_ROOM, 21U, "R001"));
     CHECK(receive_response(socket_fd, 21U, MSG_JOIN_RESULT, response));
     CHECK(strcmp(response, "FAIL|ALREADY_IN_ROOM") == 0);
@@ -446,8 +499,8 @@ int main(void)
     CHECK(strcmp(response, "OK|R002") == 0);
     CHECK(send_request(socket_fd, MSG_GET_AUCTION_STATE, 111U, "R002"));
     CHECK(receive_response(socket_fd, 111U, MSG_AUCTION_STATE, response));
-    CHECK(strncmp(response, "R002|A001|RUNNING|0|-1|",
-                  strlen("R002|A001|RUNNING|0|-1|")) == 0);
+    CHECK(strncmp(response, "R002|A001|WAITING|0|-1|",
+                  strlen("R002|A001|WAITING|0|-1|")) == 0);
     CHECK(strstr(response, "|100000|10000|0") != NULL);
 
     /* A valid token takes over a still-open/half-open session; an invalid

@@ -23,6 +23,13 @@ static const char *message_type_name(uint8_t type)
     case MSG_TIME_UPDATE: return "TIME_UPDATE";
     case MSG_TIME_WARNING: return "TIME_WARNING";
     case MSG_AUCTION_RESULT: return "AUCTION_RESULT";
+    case MSG_GET_LOBBY_STATE: return "GET_LOBBY_STATE";
+    case MSG_LOBBY_STATE: return "LOBBY_STATE";
+    case MSG_ROOM_CONTROL: return "ROOM_CONTROL";
+    case MSG_ROOM_CONTROL_RESULT: return "ROOM_CONTROL_RESULT";
+    case MSG_JOIN_DECISION: return "JOIN_DECISION";
+    case MSG_AUCTION_STARTED: return "AUCTION_STARTED";
+    case MSG_SAVED_AUCTION_RESULT: return "SAVED_AUCTION_RESULT";
     case MSG_ERROR: return "ERROR";
     default: return "UNKNOWN";
     }

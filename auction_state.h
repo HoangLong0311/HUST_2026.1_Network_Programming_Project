@@ -11,12 +11,14 @@
 #define MAX_PARTICIPANTS 64U
 #define MAX_AUCTION_ROOMS 32U
 #define MAX_PARTICIPANTS_PER_ROOM 32U
+#define DEFAULT_ONLINE_QUORUM 2U
 #define NO_ROOM "-1"
 #define AUCTION_ID_CAPACITY 8U
 #define MAX_BID_HISTORY 128U
 #define AUCTION_MIN_DURATION_MS UINT64_C(1000)
 #define AUCTION_MAX_DURATION_MS UINT64_C(3600000)
 #define AUCTION_DEFAULT_DURATION_MS UINT64_C(180000)
+#define ROOM_DEFAULT_RECONNECT_GRACE_MS UINT64_C(30000)
 
 #define PARTICIPANT_ID_CAPACITY 8U
 #define SESSION_TOKEN_CAPACITY 33U
@@ -24,12 +26,22 @@
 #define ROOM_ID_CAPACITY 8U
 #define ROOM_NAME_CAPACITY 65U
 
+struct saved_auction_result {
+    char room_id[ROOM_ID_CAPACITY];
+    char auction_id[AUCTION_ID_CAPACITY];
+    char winner_id[PARTICIPANT_ID_CAPACITY];
+    int64_t price;
+};
+
 struct participant {
     char id[PARTICIPANT_ID_CAPACITY];
     char token[SESSION_TOKEN_CAPACITY];
     char name[PARTICIPANT_NAME_CAPACITY];
     bool connected;
     char current_room_id[ROOM_ID_CAPACITY];
+    char pending_room_id[ROOM_ID_CAPACITY];
+    struct saved_auction_result saved_result;
+    struct saved_auction_result last_win;
 };
 
 struct auction_room {
@@ -38,12 +50,16 @@ struct auction_room {
     char owner_id[PARTICIPANT_ID_CAPACITY];
     char participant_ids[MAX_PARTICIPANTS_PER_ROOM][PARTICIPANT_ID_CAPACITY];
     size_t participant_count;
+    unsigned int online_quorum;
     bool ended;
     bool timer_active;
     bool warning_30_sent;
     bool warning_10_sent;
     uint64_t deadline_ms;
+    bool reconnect_grace_active;
+    uint64_t reconnect_grace_started_ms;
     char auction_id[AUCTION_ID_CAPACITY];
+    unsigned int round_number;
     enum auction_status {
         AUCTION_WAITING = 0,
         AUCTION_RUNNING,
@@ -96,6 +112,8 @@ enum state_result participant_reconnect(struct auction_state *state,
                                         const char *token,
                                         struct participant **participant);
 void participant_disconnect(struct participant *participant);
+struct participant *find_participant(struct auction_state *state,
+                                     const char *participant_id);
 
 enum state_result auction_room_create(struct auction_state *state,
                                       const struct participant *owner,
@@ -115,11 +133,22 @@ enum state_result auction_room_join(struct auction_state *state,
 enum state_result auction_room_leave(struct auction_state *state,
                                      struct participant *participant,
                                      const char *room_id);
+size_t auction_room_online_count(const struct auction_state *state,
+                                 const struct auction_room *room);
+void auction_room_select_owner(struct auction_state *state,
+                               struct auction_room *room);
+bool auction_room_reopen(struct auction_room *room);
+bool auction_room_release_offline_members(struct auction_state *state,
+                                         struct auction_room *room,
+                                         uint64_t now_ms, uint64_t grace_ms);
 
 bool auction_room_timer_start(struct auction_room *room, uint64_t now_ms,
                               uint64_t duration_ms);
+bool auction_room_timer_reset(struct auction_room *room, uint64_t now_ms,
+                              uint64_t duration_ms);
 uint64_t auction_room_remaining_ms(const struct auction_room *room,
                                    uint64_t now_ms);
-bool auction_room_expire(struct auction_room *room, uint64_t now_ms);
+bool auction_room_expire(struct auction_state *state, struct auction_room *room,
+                         uint64_t now_ms);
 
 #endif

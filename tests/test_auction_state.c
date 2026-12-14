@@ -144,6 +144,9 @@ static void test_auction_bids(void)
     assert(room != NULL);
     assert(auction_room_join(&state, alice, "R001") == STATE_OK);
     assert(auction_room_join(&state, bob, "R001") == STATE_OK);
+    assert(auction_place_bid(room, alice->id, 100000, &minimum) ==
+           AUCTION_BID_NOT_ACTIVE);
+    assert(auction_room_timer_start(room, 1000U, 5000U));
 
     assert(auction_place_bid(room, alice->id, 100000, &minimum) ==
            AUCTION_BID_OK);
