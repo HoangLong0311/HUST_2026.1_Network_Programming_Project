@@ -127,7 +127,7 @@ static void add_default_room(struct auction_state *state, const char *name)
     room->participant_count = 0;
     room->ended = false;
     (void)snprintf(room->auction_id, sizeof(room->auction_id), "A001");
-    room->auction_status = AUCTION_RUNNING;
+    room->auction_status = AUCTION_WAITING;
     room->starting_price = 100000;
     room->current_price = 0;
     room->min_increment = 10000;
@@ -253,7 +253,7 @@ enum state_result auction_room_create(struct auction_state *state,
     new_room->participant_count = 0;
     new_room->ended = false;
     (void)snprintf(new_room->auction_id, sizeof(new_room->auction_id), "A001");
-    new_room->auction_status = AUCTION_RUNNING;
+    new_room->auction_status = AUCTION_WAITING;
     new_room->starting_price = 100000;
     new_room->current_price = 0;
     new_room->min_increment = 10000;
@@ -290,7 +290,7 @@ enum state_result auction_room_create_by_server(struct auction_state *state,
     new_room->participant_count = 0;
     new_room->ended = false;
     (void)snprintf(new_room->auction_id, sizeof(new_room->auction_id), "A001");
-    new_room->auction_status = AUCTION_RUNNING;
+    new_room->auction_status = AUCTION_WAITING;
     new_room->starting_price = 100000;
     new_room->current_price = 0;
     new_room->min_increment = 10000;
@@ -469,7 +469,16 @@ enum state_result auction_room_leave(struct auction_state *state,
 bool auction_room_timer_start(struct auction_room *room, uint64_t now_ms,
                               uint64_t duration_ms)
 {
-    if (room == NULL || room->ended || room->timer_active ||
+    if (room == NULL || room->timer_active) {
+        return false;
+    }
+    return auction_room_timer_reset(room, now_ms, duration_ms);
+}
+
+bool auction_room_timer_reset(struct auction_room *room, uint64_t now_ms,
+                              uint64_t duration_ms)
+{
+    if (room == NULL || room->ended ||
         room->auction_status != AUCTION_RUNNING ||
         duration_ms < AUCTION_MIN_DURATION_MS ||
         duration_ms > AUCTION_MAX_DURATION_MS ||

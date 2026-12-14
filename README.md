@@ -50,7 +50,8 @@ make clean
 participant, JOIN/LEAVE, đặt giá, đồng bộ session/auction, reconnect takeover,
 timer, kết quả và che token trong log. Test integration khởi chạy server trên
 port được hệ điều hành cấp và kết nối nhiều client thật; kết quả G7 gồm trường
-hợp có người thắng, `NO_BID`, bid sau hạn và reconnect sau khi kết thúc.
+hợp có người thắng, phòng chưa có bid không tự kết thúc, bid sau hạn và reconnect
+sau khi kết thúc.
 
 ## Chạy chương trình
 
@@ -81,17 +82,19 @@ Trong terminal server hiển thị menu thao tác:
 Chọn `1`, sau đó nhập tên phòng. Phòng được server khởi tạo trực tiếp; client
 không thể tạo phòng qua protocol.
 
-Thời gian đấu giá mặc định của mỗi phòng là 60000 ms, tính từ khi server tạo
-phòng. Để thử nhanh, truyền thêm thời gian (1000–3600000 ms) sau port:
+Phòng mới ở trạng thái chờ và chưa đếm ngược. Sau mỗi bid hợp lệ, server đặt
+deadline mới từ thời điểm nhận bid cộng 5 phút; bid hợp lệ tiếp theo lại gia hạn
+thêm 5 phút. Cảnh báo vẫn được gửi khi còn 30 giây và 10 giây. Để thử timer
+nhanh, có thể truyền khoảng thời gian test (1000–3600000 ms) sau port:
 
 ```bash
 ./server 8080 15000
 ```
 
-Hai phòng mặc định bắt đầu đếm giờ khi server khởi động; phòng mới bắt đầu khi
-được tạo. Hết giờ, server kết thúc phiên một lần, giữ người dẫn đầu và giá hợp
-lệ của G6, rồi thông báo kết quả cho các thành viên đang kết nối. Nếu chưa có
-bid, kết quả là `NO_BID`. Phòng đã kết thúc không nhận thêm bid hoặc thành viên
+Hết giờ, server kết thúc phiên một lần, giữ người dẫn đầu và giá hợp lệ của G6,
+rồi thông báo kết quả cho các thành viên đang kết nối. Vì timer chỉ bắt đầu sau
+bid hợp lệ, phòng không có bid sẽ không tự kết thúc với `NO_BID`. Phòng đã kết
+thúc không nhận thêm bid hoặc thành viên
 mới; hiện chưa có lệnh mở lại phiên. Trạng thái chỉ tồn tại trong RAM.
 
 Server chỉ gửi cảnh báo khi còn 30 giây và 10 giây, không gửi cập nhật thời gian
@@ -232,9 +235,9 @@ không đáng tin cậy.
 | `SESSION_STATE` | `0x19` | — | `OK\|<room-id>`; `<room-id>` là `-1` nếu chưa JOIN |
 | `GET_AUCTION_STATE` | `0x1A` | `<room-id>` | `AUCTION_STATE`; chỉ member của phòng |
 | `AUCTION_STATE` | `0x1B` | — | `<room-id>\|<auction-id>\|<status>\|<price>\|<leader>\|<remaining-ms>\|<starting-price>\|<min-increment>\|<bid-count>` |
-| `TIME_UPDATE` | `0x10` | — | Snapshot `<room-id>\|<auction-id>\|<remaining-ms>` cho JOIN/RECONNECT; push `request_id=0` |
+| `TIME_UPDATE` | `0x10` | — | Snapshot `<room-id>\|<auction-id>\|<remaining-ms>` khi JOIN/RECONNECT và sau bid hợp lệ; push `request_id=0` |
 | `TIME_WARNING` | `0x11` | — | Cảnh báo tại mốc 30 giây hoặc 10 giây; push `request_id=0` |
-| `AUCTION_RESULT` | `0x13` | — | `<room-id>\|<auction-id>\|SOLD\|<winner-id>\|<price>` hoặc `<room-id>\|<auction-id>\|NO_BID`; push `request_id=0` |
+| `AUCTION_RESULT` | `0x13` | — | `<room-id>\|<auction-id>\|SOLD\|<winner-id>\|<price>` hoặc `<room-id>\|<auction-id>\|NO_BID` (phòng hiện chờ bid nên không tự kết thúc với `NO_BID`); push `request_id=0` |
 | `ERROR` | `0x14` | — | Mã lỗi dạng text |
 
 Mọi response ứng với request đều echo đúng `request_id`; thông báo server chủ
@@ -319,7 +322,8 @@ LF, và phải nằm trong giới hạn buffer được định nghĩa ở `auct
 
 ## G6 - PLACE_BID / BID_UPDATE
 
-- Mỗi room có một auction `A001` mặc định ở trạng thái `RUNNING`.
+- Mỗi room có một auction `A001` mặc định ở trạng thái `WAITING`; bid hợp lệ đầu
+  tiên chuyển phiên sang `RUNNING` và khởi động timer.
 - Giá khởi điểm là `100000`, bước giá tối thiểu là `10000`.
 - Bid phải là số nguyên dương `int64_t`, không nhận ký tự, dấu âm hoặc overflow.
 - Giá tối thiểu là starting price khi chưa có bid; sau đó là
@@ -342,9 +346,14 @@ LF, và phải nằm trong giới hạn buffer được định nghĩa ở `auct
 
 - Mỗi room có deadline monotonic độc lập; hết hạn được kiểm tra trong event loop
   và ngay trước khi xử lý bid, nên bid đến sau deadline luôn bị từ chối.
-- Server không push `TIME_UPDATE` theo chu kỳ; chỉ gửi snapshot khi JOIN/RECONNECT.
+- Timer bắt đầu sau bid hợp lệ đầu tiên. Mỗi bid hợp lệ đặt lại deadline thành
+  thời điểm xử lý bid cộng 5 phút (hoặc duration override khi chạy test).
+- Server không push `TIME_UPDATE` theo chu kỳ; gửi snapshot khi JOIN/RECONNECT
+  và sau mỗi bid hợp lệ.
+- Khi bid hợp lệ làm timer bắt đầu hoặc gia hạn, server push một snapshot
+  `TIME_UPDATE` để client cập nhật countdown cục bộ.
 - Server gửi tối đa một `TIME_WARNING` tại mốc 30 giây và một tại mốc 10 giây,
-  rồi phát một `AUCTION_RESULT` (`SOLD` hoặc `NO_BID`).
+  rồi phát `AUCTION_RESULT` với kết quả `SOLD`.
 - Room đã `ENDED` giữ nguyên kết quả trong RAM; member reconnect được phát lại
   kết quả và có thể lấy snapshot với thời gian còn lại bằng `0`.
 

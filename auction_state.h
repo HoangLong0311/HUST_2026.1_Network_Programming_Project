@@ -16,7 +16,7 @@
 #define MAX_BID_HISTORY 128U
 #define AUCTION_MIN_DURATION_MS UINT64_C(1000)
 #define AUCTION_MAX_DURATION_MS UINT64_C(3600000)
-#define AUCTION_DEFAULT_DURATION_MS UINT64_C(120000)
+#define AUCTION_DEFAULT_DURATION_MS UINT64_C(35000)
 
 #define PARTICIPANT_ID_CAPACITY 8U
 #define SESSION_TOKEN_CAPACITY 33U
@@ -120,6 +120,8 @@ enum state_result auction_room_leave(struct auction_state *state,
                                      const char *room_id);
 
 bool auction_room_timer_start(struct auction_room *room, uint64_t now_ms,
+                              uint64_t duration_ms);
+bool auction_room_timer_reset(struct auction_room *room, uint64_t now_ms,
                               uint64_t duration_ms);
 uint64_t auction_room_remaining_ms(const struct auction_room *room,
                                    uint64_t now_ms);

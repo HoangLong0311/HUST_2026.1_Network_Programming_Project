@@ -446,8 +446,8 @@ int main(void)
     CHECK(strcmp(response, "OK|R002") == 0);
     CHECK(send_request(socket_fd, MSG_GET_AUCTION_STATE, 111U, "R002"));
     CHECK(receive_response(socket_fd, 111U, MSG_AUCTION_STATE, response));
-    CHECK(strncmp(response, "R002|A001|RUNNING|0|-1|",
-                  strlen("R002|A001|RUNNING|0|-1|")) == 0);
+    CHECK(strncmp(response, "R002|A001|WAITING|0|-1|",
+                  strlen("R002|A001|WAITING|0|-1|")) == 0);
     CHECK(strstr(response, "|100000|10000|0") != NULL);
 
     /* A valid token takes over a still-open/half-open session; an invalid

@@ -100,6 +100,8 @@ static void test_join_leave_membership(void)
     room1 = auction_room_find(&state, "R001");
     room2 = auction_room_find(&state, "R002");
     assert(room1 != NULL && room2 != NULL);
+    assert(room1->auction_status == AUCTION_WAITING && !room1->timer_active);
+    assert(room2->auction_status == AUCTION_WAITING && !room2->timer_active);
 
     assert(strcmp(alice->current_room_id, NO_ROOM) == 0);
     assert(auction_room_join(&state, alice, "R001") == STATE_OK);
@@ -147,6 +149,8 @@ static void test_join_new_room_after_auction_ends(void)
     assert(ended_room != NULL);
     assert(auction_room_create_by_server(&state, "New Room", &new_room) ==
            STATE_OK);
+    assert(new_room->auction_status == AUCTION_WAITING);
+    assert(!new_room->timer_active);
     assert(auction_room_join(&state, alice, ended_room->id) == STATE_OK);
 
     ended_room->ended = true;
@@ -210,7 +214,8 @@ static void test_auction_bids(void)
     assert(auction_place_bid(room, alice->id, -100, &minimum) ==
            AUCTION_BID_INVALID_AMOUNT);
 
-    room->auction_status = AUCTION_WAITING;
+    room->auction_status = AUCTION_ENDED;
+    room->ended = true;
     assert(auction_place_bid(room, alice->id, 170000, &minimum) ==
            AUCTION_BID_NOT_ACTIVE);
 }

@@ -870,6 +870,10 @@ static int handle_place_bid(int socket_fd, const struct message *message,
         return send_text(socket_fd, MSG_BID_RESULT,
                          message->header.request_id, "FAIL|SERVER_ERROR");
     }
+    if (now > UINT64_MAX - auction_duration_ms) {
+        return send_text(socket_fd, MSG_BID_RESULT,
+                         message->header.request_id, "FAIL|SERVER_ERROR");
+    }
     process_room_timer(room, now, clients, client_count);
     bid_result = auction_place_bid(room, participant->id, amount, &minimum);
     if (bid_result == AUCTION_BID_PRICE_TOO_LOW) {
@@ -911,6 +915,11 @@ static int handle_place_bid(int socket_fd, const struct message *message,
         int response_result;
         (void)snprintf(payload, sizeof(payload), "OK|%s|%" PRId64,
                        room_id, amount);
+        if (!auction_room_timer_reset(room, now, auction_duration_ms)) {
+            logger_event(&server_logger, "ERROR",
+                         "[BID] failed to reset auction timer");
+            return PROTOCOL_ERROR;
+        }
         response_result = send_text(socket_fd, MSG_BID_RESULT,
                                     message->header.request_id, payload);
         (void)snprintf(event, sizeof(event),
@@ -918,6 +927,11 @@ static int handle_place_bid(int socket_fd, const struct message *message,
                        participant->id, amount, room_id);
         logger_event(&server_logger, "INFO", event);
         broadcast_bid_update(room, state, clients, client_count);
+        (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
+                       room->id, room->auction_id,
+                       auction_room_remaining_ms(room, now));
+        broadcast_room_event(room, MSG_TIME_UPDATE, payload,
+                             clients, client_count);
         (void)snprintf(event, sizeof(event),
                        "[BID UPDATE] %s new_price=%" PRId64 " leader=%s",
                        room_id, amount, participant->id);
@@ -1375,25 +1389,6 @@ int main(int argc, char *argv[])
         server_port = ntohs(server_address.sin_port);
     }
 
-    {
-        uint64_t now;
-        size_t index;
-        if (monotonic_ms(&now) != 0) {
-            perror("clock_gettime");
-            close(server_fd);
-            logger_close(&server_logger);
-            return EXIT_FAILURE;
-        }
-        for (index = 0; index < state.room_count; index++) {
-            if (!auction_room_timer_start(&state.rooms[index], now,
-                                          auction_duration_ms)) {
-                fprintf(stderr, "Cannot start auction timer\n");
-                close(server_fd);
-                logger_close(&server_logger);
-                return EXIT_FAILURE;
-            }
-        }
-    }
     printf("Server dang lang nghe tai port %u...\n", (unsigned int)server_port);
     fflush(stdout);
     print_server_menu();
@@ -1512,13 +1507,9 @@ int main(int argc, char *argv[])
                     if (server_create_mode) {
                         enum state_result result;
                         struct auction_room *room;
-                        uint64_t now;
 
                         if (!server_room_name_valid(server_input)) {
                             printf("Ten phong khong hop le.\n");
-                        } else if (monotonic_ms(&now) != 0 ||
-                                   now > UINT64_MAX - auction_duration_ms) {
-                            printf("Khong the tao phong.\n");
                         } else {
                             result = auction_room_create_by_server(
                                 &state, server_input, &room);
@@ -1526,9 +1517,7 @@ int main(int argc, char *argv[])
                                 printf("Da dat gioi han so phong.\n");
                             } else if (result == STATE_DUPLICATE_NAME) {
                                 printf("Ten phong da ton tai.\n");
-                            } else if (result != STATE_OK ||
-                                       !auction_room_timer_start(
-                                           room, now, auction_duration_ms)) {
+                            } else if (result != STATE_OK) {
                                 printf("Khong the tao phong.\n");
                             } else {
                                 printf("Da tao phong %s|%s.\n",
