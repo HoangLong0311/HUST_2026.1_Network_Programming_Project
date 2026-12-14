@@ -11,9 +11,147 @@
 #include <inttypes.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 static struct logger client_logger;
+static char current_auction_id[AUCTION_ID_CAPACITY];
+static uint64_t countdown_deadline_ms;
+static uint64_t countdown_last_displayed = UINT64_MAX;
+static int countdown_active;
+
+static int monotonic_ms(uint64_t *value)
+{
+    struct timespec now;
+
+    if (value == NULL || clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
+        now.tv_sec < 0 ||
+        (uint64_t)now.tv_sec > (UINT64_MAX - 999U) / 1000U) {
+        return -1;
+    }
+    *value = (uint64_t)now.tv_sec * 1000U +
+             (uint64_t)now.tv_nsec / 1000000U;
+    return 0;
+}
+
+static void set_countdown(uint64_t remaining_ms)
+{
+    uint64_t now;
+
+    if (monotonic_ms(&now) != 0 ||
+        now > UINT64_MAX - remaining_ms) {
+        countdown_active = 0;
+        return;
+    }
+    countdown_deadline_ms = now + remaining_ms;
+    countdown_active = remaining_ms != 0U;
+    countdown_last_displayed = UINT64_MAX;
+}
+
+static int parse_u64_field(char *text, size_t field_index, uint64_t *value)
+{
+    char *field = text;
+    size_t index;
+    char *end;
+    unsigned long long parsed;
+
+    for (index = 0; index < field_index; index++) {
+        field = strchr(field, '|');
+        if (field == NULL) {
+            return -1;
+        }
+        field++;
+    }
+    end = strchr(field, '|');
+    if (end != NULL) {
+        *end = '\0';
+    }
+    if (*field == '\0') {
+        return -1;
+    }
+    for (end = field; *end != '\0'; end++) {
+        if (*end < '0' || *end > '9') {
+            return -1;
+        }
+    }
+    errno = 0;
+    parsed = strtoull(field, &end, 10);
+    if (errno == ERANGE || *end != '\0') {
+        return -1;
+    }
+    *value = (uint64_t)parsed;
+    return 0;
+}
+
+static void update_countdown_from_message(const struct message *message)
+{
+    char payload[PROTOCOL_MAX_PAYLOAD + 1U];
+    uint64_t remaining;
+    size_t field_index;
+
+    if (message->header.type == MSG_AUCTION_RESULT) {
+        countdown_active = 0;
+        countdown_last_displayed = UINT64_MAX;
+        return;
+    }
+    if (message->header.type == MSG_AUCTION_STATE) {
+        const char *auction_id;
+        const char *field_end;
+        size_t auction_id_length;
+
+        current_auction_id[0] = '\0';
+        auction_id = memchr(message->payload, '|',
+                            message->header.payload_length);
+        if (auction_id == NULL) {
+            return;
+        }
+        auction_id++;
+        field_end = memchr(auction_id, '|',
+                           message->header.payload_length -
+                               (size_t)(auction_id - (const char *)message->payload));
+        if (field_end == NULL) {
+            return;
+        }
+        auction_id_length = (size_t)(field_end - auction_id);
+        if (auction_id_length == 0U ||
+            auction_id_length >= sizeof(current_auction_id)) {
+            return;
+        }
+        memcpy(current_auction_id, auction_id, auction_id_length);
+        current_auction_id[auction_id_length] = '\0';
+        field_index = 5U;
+    } else if (message->header.type == MSG_TIME_UPDATE) {
+        field_index = 2U;
+    } else {
+        return;
+    }
+    memcpy(payload, message->payload, message->header.payload_length);
+    payload[message->header.payload_length] = '\0';
+    if (parse_u64_field(payload, field_index, &remaining) == 0) {
+        set_countdown(remaining);
+    }
+}
+
+static void print_countdown_if_changed(void)
+{
+    uint64_t now;
+    uint64_t remaining_ms;
+    uint64_t remaining_seconds;
+
+    if (!countdown_active || monotonic_ms(&now) != 0) {
+        return;
+    }
+    remaining_ms = now >= countdown_deadline_ms
+                       ? 0U
+                       : countdown_deadline_ms - now;
+    remaining_seconds = remaining_ms / 1000U +
+                        (remaining_ms % 1000U != 0U ? 1U : 0U);
+    if (remaining_seconds == countdown_last_displayed) {
+        return;
+    }
+    countdown_last_displayed = remaining_seconds;
+    fflush(stdout);
+}
 
 static int is_safe_text(const char *text, size_t maximum_length, int allow_empty)
 {
@@ -66,6 +204,7 @@ static int print_notification(const struct message *message)
     const char *label;
 
     if (message->header.request_id != 0U) return 0;
+    update_countdown_from_message(message);
     switch (message->header.type) {
     case MSG_BID_UPDATE: label = "BID_UPDATE"; break;
     case MSG_TIME_UPDATE: label = "TIME_UPDATE"; break;
@@ -108,6 +247,7 @@ static int receive_response_copy(int socket_fd, uint32_t request_id,
                 response.header.type);
         return -1;
     }
+    update_countdown_from_message(&response);
 
     if (payload != NULL) {
         if (payload_capacity == 0U ||
@@ -220,7 +360,7 @@ static int read_live_line(int socket_fd, char *text, size_t capacity)
     descriptors[1].events = POLLIN;
 
     for (;;) {
-        int ready = poll(descriptors, 2, -1);
+        int ready = poll(descriptors, 2, 1000);
         size_t length;
 
         if (ready < 0) {
@@ -228,6 +368,10 @@ static int read_live_line(int socket_fd, char *text, size_t capacity)
                 continue;
             }
             return -1;
+        }
+        if (ready == 0) {
+            print_countdown_if_changed();
+            continue;
         }
         if (descriptors[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             struct message push;
@@ -365,13 +509,13 @@ int main(int argc, char *argv[])
 
         printf("\n===== ONLINE AUCTION CLIENT =====\n");
         printf("1. List rooms\n");
-        printf("3. Join room\n");
-        printf("4. Leave room\n");
-        printf("5. View room state\n");
-        printf("6. Place bid\n");
-        printf("7. View current room\n");
-        printf("8. Reconnect help\n");
-        printf("9. Exit\n");
+        printf("2. Join room\n");
+        printf("3. Leave room\n");
+        printf("4. View room state\n");
+        printf("5. Place bid\n");
+        printf("6. View current room\n");
+        printf("7. Reconnect help\n");
+        printf("8. Exit\n");
         printf("Choose: ");
         fflush(stdout);
         request_result = read_live_line(socket_fd, command, sizeof(command));
@@ -386,7 +530,7 @@ int main(int argc, char *argv[])
         if (request_result > 1) {
             continue;
         }
-        if (strcmp(command, "9") == 0 || strcmp(command, "0") == 0 ||
+        if (strcmp(command, "8") == 0 || strcmp(command, "0") == 0 ||
             strcmp(command, "exit") == 0) {
             break;
         }
@@ -396,7 +540,7 @@ int main(int argc, char *argv[])
             request_result = exchange_request(socket_fd, MSG_LIST_ROOMS,
                                               request_id, NULL, 0,
                                               MSG_ROOM_LIST, "ROOM_LIST");
-        } else if (strcmp(command, "3") == 0) {
+        } else if (strcmp(command, "2") == 0) {
             char room_id[ROOM_ID_CAPACITY];
 
             printf("[JOIN ROOM]\nRoom ID: ");
@@ -414,6 +558,7 @@ int main(int argc, char *argv[])
             if (request_result == 0) {
                 (void)snprintf(current_room_id, sizeof(current_room_id),
                                "%s", room_id);
+                current_auction_id[0] = '\0';
                 printf("Successfully joined room %s.\n", room_id);
                 printf("Current room: %s\n", current_room_id);
                 request_result = receive_response(socket_fd, request_id,
@@ -428,7 +573,7 @@ int main(int argc, char *argv[])
             } else if (request_result == 1) {
                 printf("Join room failed.\n");
             }
-        } else if (strcmp(command, "4") == 0) {
+        } else if (strcmp(command, "3") == 0) {
             char room_id[ROOM_ID_CAPACITY];
 
             if (strcmp(current_room_id, NO_ROOM) == 0) {
@@ -445,13 +590,16 @@ int main(int argc, char *argv[])
             if (request_result == 0) {
                 (void)snprintf(current_room_id, sizeof(current_room_id),
                                "%s", NO_ROOM);
+                current_auction_id[0] = '\0';
+                countdown_active = 0;
+                countdown_last_displayed = UINT64_MAX;
                 printf("Successfully left room %s.\n", room_id);
                 printf("You are not currently in a room.\n");
                 request_result = receive_response(socket_fd, request_id,
                                                   MSG_ROOM_STATE,
                                                   "ROOM_STATE");
             }
-        } else if (strcmp(command, "5") == 0) {
+        } else if (strcmp(command, "4") == 0) {
             char room_id[ROOM_ID_CAPACITY];
 
             printf("Room ID: ");
@@ -463,7 +611,7 @@ int main(int argc, char *argv[])
                                               request_id, room_id,
                                               strlen(room_id),
                                               MSG_ROOM_STATE, "ROOM_STATE");
-        } else if (strcmp(command, "7") == 0) {
+        } else if (strcmp(command, "6") == 0) {
             if (strcmp(current_room_id, NO_ROOM) == 0) {
                 printf("You are not currently in a room.\n");
             } else {
@@ -477,30 +625,26 @@ int main(int argc, char *argv[])
                 }
             }
             continue;
-        } else if (strcmp(command, "8") == 0) {
+        } else if (strcmp(command, "7") == 0) {
             printf("Reconnect tu terminal moi:\n");
             printf("  ./client --reconnect P001 <session-token>\n");
             continue;
-        } else if (strcmp(command, "6") == 0) {
-            char room_id[ROOM_ID_CAPACITY];
-            char auction_id[AUCTION_ID_CAPACITY];
+        } else if (strcmp(command, "5") == 0) {
             char amount_text[64];
             char payload[ROOM_ID_CAPACITY + AUCTION_ID_CAPACITY + 80U];
             char *end;
             int64_t amount;
 
-            printf("[PLACE BID]\nEnter room ID: ");
-            fflush(stdout);
-            if (read_live_line(socket_fd, room_id, sizeof(room_id)) <= 0) {
+            if (strcmp(current_room_id, NO_ROOM) == 0) {
+                printf("Join a room before placing a bid.\n");
                 continue;
             }
-            printf("Enter auction ID: ");
-            fflush(stdout);
-            if (read_live_line(socket_fd, auction_id,
-                                sizeof(auction_id)) <= 0) {
+            if (current_auction_id[0] == '\0') {
+                printf("Auction state is unavailable. Refresh your room state first.\n");
                 continue;
             }
-            printf("Enter your bid: ");
+            printf("[PLACE BID] Current room: %s, auction: %s\nEnter your bid: ",
+                   current_room_id, current_auction_id);
             fflush(stdout);
             if (read_live_line(socket_fd, amount_text,
                                 sizeof(amount_text)) <= 0) {
@@ -516,7 +660,7 @@ int main(int argc, char *argv[])
                 continue;
             }
             if (snprintf(payload, sizeof(payload), "%s|%s|%" PRId64,
-                         room_id, auction_id, amount) >=
+                         current_room_id, current_auction_id, amount) >=
                 (int)sizeof(payload)) {
                 printf("Payload khong hop le.\n");
                 continue;

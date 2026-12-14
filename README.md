@@ -69,6 +69,18 @@ integration test độc lập:
 ./server 25000
 ```
 
+Trong terminal server hiển thị menu thao tác:
+
+```text
+===== SERVER MENU =====
+1. Create room
+2. List rooms
+3. Exit
+```
+
+Chọn `1`, sau đó nhập tên phòng. Phòng được server khởi tạo trực tiếp; client
+không thể tạo phòng qua protocol.
+
 Thời gian đấu giá mặc định của mỗi phòng là 60000 ms, tính từ khi server tạo
 phòng. Để thử nhanh, truyền thêm thời gian (1000–3600000 ms) sau port:
 
@@ -83,8 +95,8 @@ bid, kết quả là `NO_BID`. Phòng đã kết thúc không nhận thêm bid h
 mới; hiện chưa có lệnh mở lại phiên. Trạng thái chỉ tồn tại trong RAM.
 
 Server chỉ gửi cảnh báo khi còn 30 giây và 10 giây, không gửi cập nhật thời gian
-mỗi giây. Thành viên vừa JOIN hoặc RECONNECT được gửi snapshot thời gian hiện tại;
-nếu phiên đã kết
+mỗi giây. Client dùng snapshot thời gian từ server để tự hiển thị đếm ngược cục bộ.
+Thành viên vừa JOIN hoặc RECONNECT được gửi snapshot thời gian hiện tại; nếu phiên đã kết
 thúc, participant reconnect vào membership cũ được gửi lại kết quả. Sau CONNECT
 hoặc RECONNECT, client gọi `GET_SESSION_STATE`; nếu đang ở phòng, client gọi tiếp
 `GET_AUCTION_STATE` để khôi phục phòng, giá, người dẫn đầu, trạng thái và thời
@@ -121,18 +133,21 @@ Hoặc dùng menu tương tác:
 ```text
 ===== ONLINE AUCTION CLIENT =====
 1. List rooms
-3. Join room
-4. Leave room
-5. View room state
-6. Place bid
-7. View current room
-8. Reconnect help
-9. Exit
+2. Join room
+3. Leave room
+4. View room state
+5. Place bid
+6. View current room
+7. Reconnect help
+8. Exit
 ```
 
 Khi join thành công, server trả `JOIN_RESULT` rồi `ROOM_STATE`. Client chỉ
 cập nhật room local sau khi nhận `OK|<room-id>`; server là nguồn dữ liệu
 authoritative.
+Trong menu `Place bid`, client chỉ yêu cầu nhập số tiền; room ID lấy từ phòng
+hiện tại và auction ID lấy từ `AUCTION_STATE`. Nếu chưa tham gia phòng, client
+từ chối đặt giá và không gửi request.
 
 Server khởi tạo sẵn `R001|Demo Room` và `R002|Practice Room`. Mỗi phòng mới
 được cấp ID tăng dần; tên phòng trùng bị từ chối. Participant, token và phòng
@@ -290,6 +305,10 @@ LF, và phải nằm trong giới hạn buffer được định nghĩa ở `auct
 - Room lưu `participant_ids[]`, `participant_count` và trạng thái `ended`.
 - JOIN thành công cập nhật đồng thời room membership và
   `participant.current_room_id`, rồi gửi `JOIN_RESULT` và `ROOM_STATE`.
+- Khi đấu giá của phòng hiện tại đã kết thúc, JOIN một phòng đang mở sẽ tự
+  chuyển participant khỏi membership cũ; bid history và kết quả phòng cũ vẫn
+  được giữ nguyên. Với phòng còn hoạt động, participant vẫn chỉ được ở một
+  phòng tại một thời điểm.
 - LEAVE chỉ xóa membership; participant không bị xóa khỏi Participant Manager,
   bid history chưa tồn tại ở G5 và room không tự kết thúc.
 - Disconnect không phải leave: membership và `current_room_id` được giữ. Khi

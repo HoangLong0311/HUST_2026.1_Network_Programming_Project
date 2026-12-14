@@ -75,6 +75,11 @@ static void test_multiple_rooms_are_managed_in_memory(void)
     assert(auction_room_create(&state, owner, "", &room) ==
            STATE_INVALID_ARGUMENT);
 
+    assert(auction_room_create_by_server(&state, "Server Room", &room) ==
+           STATE_OK);
+    assert(strcmp(room->id, "R004") == 0);
+    assert(strcmp(room->owner_id, "SYSTEM") == 0);
+
     participant_disconnect(owner);
     assert(auction_room_create(&state, owner, "Offline owner room", &room) ==
            STATE_INVALID_ARGUMENT);
@@ -129,6 +134,43 @@ static void test_join_leave_membership(void)
     assert(auction_room_join(&state, alice, "R001") == STATE_ROOM_FULL);
 }
 
+static void test_join_new_room_after_auction_ends(void)
+{
+    struct auction_state state;
+    struct participant *alice;
+    struct auction_room *ended_room;
+    struct auction_room *new_room;
+
+    auction_state_init(&state);
+    assert(participant_connect(&state, "Alice", &alice) == STATE_OK);
+    ended_room = auction_room_find(&state, "R001");
+    assert(ended_room != NULL);
+    assert(auction_room_create_by_server(&state, "New Room", &new_room) ==
+           STATE_OK);
+    assert(auction_room_join(&state, alice, ended_room->id) == STATE_OK);
+
+    ended_room->ended = true;
+    ended_room->auction_status = AUCTION_ENDED;
+    ended_room->has_bid = true;
+    ended_room->current_price = 120000;
+    (void)snprintf(ended_room->highest_bidder_id,
+                   sizeof(ended_room->highest_bidder_id), "%s", alice->id);
+
+    new_room->participant_count = MAX_PARTICIPANTS_PER_ROOM;
+    assert(auction_room_join(&state, alice, new_room->id) == STATE_ROOM_FULL);
+    assert(strcmp(alice->current_room_id, ended_room->id) == 0);
+    assert(ended_room->participant_count == 1U);
+
+    new_room->participant_count = 0U;
+    assert(auction_room_join(&state, alice, new_room->id) == STATE_OK);
+    assert(strcmp(alice->current_room_id, new_room->id) == 0);
+    assert(ended_room->participant_count == 0U);
+    assert(new_room->participant_count == 1U);
+    assert(ended_room->has_bid);
+    assert(ended_room->current_price == 120000);
+    assert(strcmp(ended_room->highest_bidder_id, alice->id) == 0);
+}
+
 static void test_auction_bids(void)
 {
     struct auction_state state;
@@ -178,6 +220,7 @@ int main(void)
     test_connect_disconnect_and_reconnect();
     test_multiple_rooms_are_managed_in_memory();
     test_join_leave_membership();
+    test_join_new_room_after_auction_ends();
     test_auction_bids();
     puts("auction state tests passed");
     return 0;
