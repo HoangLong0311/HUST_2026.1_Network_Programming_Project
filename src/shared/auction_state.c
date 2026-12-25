@@ -123,7 +123,6 @@ static void add_default_room(struct auction_state *state, const char *name)
     (void)snprintf(room->id, sizeof(room->id), "R%03" PRIu32,
                    state->next_room_number++);
     (void)snprintf(room->name, sizeof(room->name), "%s", name);
-    (void)snprintf(room->owner_id, sizeof(room->owner_id), "%s", "SYSTEM");
     room->participant_count = 0;
     room->ended = false;
     (void)snprintf(room->auction_id, sizeof(room->auction_id), "A001");
@@ -146,8 +145,8 @@ void auction_state_init(struct auction_state *state)
     state->next_participant_number = 1;
     state->next_room_number = 1;
 
-    add_default_room(state, "Demo Room");
-    add_default_room(state, "Practice Room");
+    add_default_room(state, "Laptop Gaming");
+    add_default_room(state, "May anh DSLR");
 }
 
 enum state_result participant_connect(struct auction_state *state,
@@ -225,45 +224,6 @@ void participant_disconnect(struct participant *participant)
     }
 }
 
-enum state_result auction_room_create(struct auction_state *state,
-                                      const struct participant *owner,
-                                      const char *name,
-                                      struct auction_room **room)
-{
-    struct auction_room *new_room;
-
-    if (state == NULL || owner == NULL || room == NULL ||
-        !is_connected_participant(state, owner) ||
-        !is_safe_text(name, ROOM_NAME_CAPACITY)) {
-        return STATE_INVALID_ARGUMENT;
-    }
-    if (state->room_count == MAX_AUCTION_ROOMS) {
-        return STATE_CAPACITY_REACHED;
-    }
-    if (room_name_exists(state, name)) {
-        return STATE_DUPLICATE_NAME;
-    }
-
-    new_room = &state->rooms[state->room_count++];
-    (void)snprintf(new_room->id, sizeof(new_room->id), "R%03" PRIu32,
-                   state->next_room_number++);
-    (void)snprintf(new_room->name, sizeof(new_room->name), "%s", name);
-    (void)snprintf(new_room->owner_id, sizeof(new_room->owner_id), "%s",
-                   owner->id);
-    new_room->participant_count = 0;
-    new_room->ended = false;
-    (void)snprintf(new_room->auction_id, sizeof(new_room->auction_id), "A001");
-    new_room->auction_status = AUCTION_WAITING;
-    new_room->starting_price = 100000;
-    new_room->current_price = 0;
-    new_room->min_increment = 10000;
-    new_room->has_bid = false;
-    new_room->bid_count = 0;
-    new_room->highest_bidder_id[0] = '\0';
-    *room = new_room;
-    return STATE_OK;
-}
-
 enum state_result auction_room_create_by_server(struct auction_state *state,
                                                 const char *name,
                                                 struct auction_room **room)
@@ -285,8 +245,6 @@ enum state_result auction_room_create_by_server(struct auction_state *state,
     (void)snprintf(new_room->id, sizeof(new_room->id), "R%03" PRIu32,
                    state->next_room_number++);
     (void)snprintf(new_room->name, sizeof(new_room->name), "%s", name);
-    (void)snprintf(new_room->owner_id, sizeof(new_room->owner_id), "%s",
-                   "SYSTEM");
     new_room->participant_count = 0;
     new_room->ended = false;
     (void)snprintf(new_room->auction_id, sizeof(new_room->auction_id), "A001");

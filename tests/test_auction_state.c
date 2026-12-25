@@ -52,7 +52,6 @@ static void test_connect_disconnect_and_reconnect(void)
 static void test_multiple_rooms_are_managed_in_memory(void)
 {
     struct auction_state state;
-    struct participant *owner;
     struct auction_room *room;
     const struct auction_room *first_room;
 
@@ -62,27 +61,20 @@ static void test_multiple_rooms_are_managed_in_memory(void)
     assert(first_room != NULL);
     assert(strcmp(first_room->id, "R001") == 0);
 
-    assert(participant_connect(&state, "Room owner", &owner) == STATE_OK);
-    assert(auction_room_create(&state, owner, "Sunday Auction", &room) ==
+    assert(auction_room_create_by_server(&state, "Sunday Auction", &room) ==
            STATE_OK);
     assert(state.room_count == 3U);
     assert(strcmp(room->id, "R003") == 0);
     assert(strcmp(room->name, "Sunday Auction") == 0);
-    assert(strcmp(room->owner_id, owner->id) == 0);
 
-    assert(auction_room_create(&state, owner, "Sunday Auction", &room) ==
+    assert(auction_room_create_by_server(&state, "Sunday Auction", &room) ==
            STATE_DUPLICATE_NAME);
-    assert(auction_room_create(&state, owner, "", &room) ==
+    assert(auction_room_create_by_server(&state, "", &room) ==
            STATE_INVALID_ARGUMENT);
 
     assert(auction_room_create_by_server(&state, "Server Room", &room) ==
            STATE_OK);
     assert(strcmp(room->id, "R004") == 0);
-    assert(strcmp(room->owner_id, "SYSTEM") == 0);
-
-    participant_disconnect(owner);
-    assert(auction_room_create(&state, owner, "Offline owner room", &room) ==
-           STATE_INVALID_ARGUMENT);
 }
 
 static void test_join_leave_membership(void)

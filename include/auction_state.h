@@ -35,7 +35,6 @@ struct participant {
 struct auction_room {
     char id[ROOM_ID_CAPACITY];
     char name[ROOM_NAME_CAPACITY];
-    char owner_id[PARTICIPANT_ID_CAPACITY];
     char participant_ids[MAX_PARTICIPANTS_PER_ROOM][PARTICIPANT_ID_CAPACITY];
     size_t participant_count;
     bool ended;
@@ -97,10 +96,6 @@ enum state_result participant_reconnect(struct auction_state *state,
                                         struct participant **participant);
 void participant_disconnect(struct participant *participant);
 
-enum state_result auction_room_create(struct auction_state *state,
-                                      const struct participant *owner,
-                                      const char *name,
-                                      struct auction_room **room);
 enum state_result auction_room_create_by_server(struct auction_state *state,
                                                 const char *name,
                                                 struct auction_room **room);

@@ -1,3 +1,4 @@
+#include "client_internal.h"
 #include "auction_state.h"
 #include "logger.h"
 #include "protocol.h"
@@ -9,16 +10,20 @@
 #include <string.h>
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
-static struct logger client_logger;
-static char current_auction_id[AUCTION_ID_CAPACITY];
-static uint64_t countdown_deadline_ms;
-static uint64_t countdown_last_displayed = UINT64_MAX;
-static int countdown_active;
+struct logger client_logger;
+char current_auction_id[AUCTION_ID_CAPACITY];
+char current_participant_id[PARTICIPANT_ID_CAPACITY];
+char current_item_name[ROOM_NAME_CAPACITY];
+char current_room_id[ROOM_ID_CAPACITY];
+uint64_t countdown_deadline_ms;
+uint64_t countdown_last_displayed = UINT64_MAX;
+int countdown_active;
 
 static int monotonic_ms(uint64_t *value)
 {
@@ -83,7 +88,7 @@ static int parse_u64_field(char *text, size_t field_index, uint64_t *value)
     return 0;
 }
 
-static void update_countdown_from_message(const struct message *message)
+void update_countdown_from_message(const struct message *message)
 {
     char payload[PROTOCOL_MAX_PAYLOAD + 1U];
     uint64_t remaining;
@@ -132,7 +137,7 @@ static void update_countdown_from_message(const struct message *message)
     }
 }
 
-static void print_countdown_if_changed(void)
+void print_countdown_if_changed(void)
 {
     uint64_t now;
     uint64_t remaining_ms;
@@ -153,7 +158,7 @@ static void print_countdown_if_changed(void)
     fflush(stdout);
 }
 
-static int is_safe_text(const char *text, size_t maximum_length, int allow_empty)
+int is_safe_text(const char *text, size_t maximum_length, int allow_empty)
 {
     const unsigned char *character = (const unsigned char *)text;
     size_t length = strlen(text);
@@ -171,242 +176,6 @@ static int is_safe_text(const char *text, size_t maximum_length, int allow_empty
     return 1;
 }
 
-static int send_request(int socket_fd, uint8_t type, uint32_t request_id,
-                        const void *payload, size_t payload_length)
-{
-    struct message_header header;
-
-    if (payload_length > PROTOCOL_MAX_PAYLOAD) {
-        return PROTOCOL_ERROR;
-    }
-    header.magic = PROTOCOL_MAGIC;
-    header.version = PROTOCOL_VERSION;
-    header.type = type;
-    header.request_id = request_id;
-    header.payload_length = (uint32_t)payload_length;
-    header.reserved = 0;
-    if (send_message(socket_fd, &header, payload) != PROTOCOL_OK) {
-        logger_event(&client_logger, "ERROR", "send_message failed");
-        return PROTOCOL_ERROR;
-    }
-    logger_message(&client_logger, "SEND", &header, payload);
-    return PROTOCOL_OK;
-}
-
-static void print_payload(const struct message *message)
-{
-    printf("%.*s\n", (int)message->header.payload_length,
-           (const char *)message->payload);
-}
-
-static int print_notification(const struct message *message)
-{
-    const char *label;
-
-    if (message->header.request_id != 0U) return 0;
-    update_countdown_from_message(message);
-    switch (message->header.type) {
-    case MSG_BID_UPDATE: label = "BID_UPDATE"; break;
-    case MSG_TIME_UPDATE: label = "TIME_UPDATE"; break;
-    case MSG_TIME_WARNING: label = "TIME_WARNING"; break;
-    case MSG_AUCTION_RESULT: label = "AUCTION_RESULT"; break;
-    default: return 0;
-    }
-    printf("\n%s: ", label);
-    print_payload(message);
-    fflush(stdout);
-    return 1;
-}
-
-/* Returns 0 for the expected response, 1 for a server error, and -1 for I/O. */
-static int receive_response_copy(int socket_fd, uint32_t request_id,
-                                 uint8_t expected_type, const char *label,
-                                 char *payload, size_t payload_capacity)
-{
-    struct message response;
-
-    do {
-        if (recv_message(socket_fd, &response) != PROTOCOL_OK) {
-            logger_event(&client_logger, "ERROR", "receive frame failed");
-            fprintf(stderr, "Khong the nhan phan hoi tu server.\n");
-            return -1;
-        }
-        logger_message(&client_logger, "RECV", &response.header, response.payload);
-    } while (print_notification(&response));
-    if (response.header.request_id != request_id) {
-        fprintf(stderr, "request_id phan hoi khong khop.\n");
-        return -1;
-    }
-    if (response.header.type == MSG_ERROR) {
-        printf("ERROR: ");
-        print_payload(&response);
-        return 1;
-    }
-    if (response.header.type != expected_type) {
-        fprintf(stderr, "Loai phan hoi khong hop le: 0x%02x\n",
-                response.header.type);
-        return -1;
-    }
-    update_countdown_from_message(&response);
-
-    if (payload != NULL) {
-        if (payload_capacity == 0U ||
-            response.header.payload_length >= payload_capacity) {
-            fprintf(stderr, "Payload phan hoi qua dai.\n");
-            return -1;
-        }
-        memcpy(payload, response.payload, response.header.payload_length);
-        payload[response.header.payload_length] = '\0';
-    }
-
-    printf("%s: ", label);
-    print_payload(&response);
-    if ((expected_type == MSG_JOIN_RESULT ||
-         expected_type == MSG_LEAVE_RESULT ||
-         expected_type == MSG_BID_RESULT) &&
-        response.header.payload_length >= 4U &&
-        strncmp((const char *)response.payload, "FAIL", 4U) == 0) {
-        return 1;
-    }
-    return 0;
-}
-
-static int receive_response(int socket_fd, uint32_t request_id,
-                            uint8_t expected_type, const char *label)
-{
-    return receive_response_copy(socket_fd, request_id, expected_type, label,
-                                 NULL, 0U);
-}
-
-static int exchange_request(int socket_fd, uint8_t type, uint32_t request_id,
-                            const void *payload, size_t payload_length,
-                            uint8_t expected_type, const char *label)
-{
-    if (send_request(socket_fd, type, request_id, payload, payload_length) !=
-        PROTOCOL_OK) {
-        fprintf(stderr, "Khong the gui yeu cau den server.\n");
-        return -1;
-    }
-    return receive_response(socket_fd, request_id, expected_type, label);
-}
-
-static int exchange_request_copy(int socket_fd, uint8_t type,
-                                 uint32_t request_id,
-                                 const void *payload, size_t payload_length,
-                                 uint8_t expected_type, const char *label,
-                                 char *response, size_t response_capacity)
-{
-    if (send_request(socket_fd, type, request_id, payload, payload_length) !=
-        PROTOCOL_OK) {
-        fprintf(stderr, "Khong the gui yeu cau den server.\n");
-        return -1;
-    }
-    return receive_response_copy(socket_fd, request_id, expected_type, label,
-                                 response, response_capacity);
-}
-
-static int request_auction_state(int socket_fd, uint32_t request_id,
-                                 const char *room_id)
-{
-    return exchange_request(socket_fd, MSG_GET_AUCTION_STATE, request_id,
-                            room_id, strlen(room_id), MSG_AUCTION_STATE,
-                            "AUCTION_STATE");
-}
-
-static int synchronize_session(int socket_fd, uint32_t *request_id,
-                               char current_room_id[ROOM_ID_CAPACITY])
-{
-    char response[ROOM_ID_CAPACITY + 3U];
-    const char *room_id;
-    int result;
-
-    (*request_id)++;
-    result = exchange_request_copy(socket_fd, MSG_GET_SESSION_STATE,
-                                   *request_id, NULL, 0U,
-                                   MSG_SESSION_STATE, "SESSION_STATE",
-                                   response, sizeof(response));
-    if (result != 0) {
-        return result;
-    }
-    if (strncmp(response, "OK|", 3U) != 0) {
-        fprintf(stderr, "SESSION_STATE khong hop le.\n");
-        return -1;
-    }
-    room_id = response + 3U;
-    if (!is_safe_text(room_id, ROOM_ID_CAPACITY, 0)) {
-        fprintf(stderr, "Room ID trong SESSION_STATE khong hop le.\n");
-        return -1;
-    }
-    (void)snprintf(current_room_id, ROOM_ID_CAPACITY, "%s", room_id);
-    if (strcmp(current_room_id, NO_ROOM) == 0) {
-        return 0;
-    }
-
-    (*request_id)++;
-    return request_auction_state(socket_fd, *request_id, current_room_id);
-}
-
-static void trim_line_ending(char *text)
-{
-    text[strcspn(text, "\r\n")] = '\0';
-}
-
-static int read_live_line(int socket_fd, char *text, size_t capacity)
-{
-    struct pollfd descriptors[2];
-    descriptors[0].fd = STDIN_FILENO;
-    descriptors[0].events = POLLIN;
-    descriptors[1].fd = socket_fd;
-    descriptors[1].events = POLLIN;
-
-    for (;;) {
-        int ready = poll(descriptors, 2, 1000);
-        size_t length;
-
-        if (ready < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return -1;
-        }
-        if (ready == 0) {
-            print_countdown_if_changed();
-            continue;
-        }
-        if (descriptors[1].revents & (POLLIN | POLLHUP | POLLERR)) {
-            struct message push;
-            if (recv_message(socket_fd, &push) != PROTOCOL_OK) {
-                return -1;
-            }
-            logger_message(&client_logger, "RECV",
-                           &push.header, push.payload);
-            if (!print_notification(&push)) {
-                fprintf(stderr, "Nhan duoc message khong mong doi.\n");
-                return -1;
-            }
-            descriptors[1].revents = 0;
-        }
-        if (descriptors[0].revents & (POLLIN | POLLHUP)) {
-            if (fgets(text, (int)capacity, stdin) == NULL) {
-                return 0;
-            }
-            length = strlen(text);
-            if (length == capacity - 1U &&
-                (length == 0U || text[length - 1U] != '\n')) {
-                int character;
-                while ((character = getchar()) != '\n' &&
-                       character != EOF) {
-                }
-                printf("Input qua dai.\n");
-                text[0] = '\0';
-                return 1;
-            }
-            trim_line_ending(text);
-            return 1;
-        }
-    }
-}
-
 static void print_usage(const char *program)
 {
     fprintf(stderr, "Su dung:\n");
@@ -419,11 +188,11 @@ int main(int argc, char *argv[])
     int socket_fd;
     int request_result;
     uint32_t request_id = 1;
-    char current_room_id[ROOM_ID_CAPACITY];
     uint8_t initial_type = MSG_CONNECT;
     uint8_t expected_initial_type = MSG_CONNECT_RESULT;
     const char *initial_payload = "";
     size_t initial_payload_length = 0;
+    char initial_response[PROTOCOL_MAX_PAYLOAD + 1U];
     char reconnect_payload[PARTICIPANT_ID_CAPACITY + SESSION_TOKEN_CAPACITY];
     struct sockaddr_in server_address;
 
@@ -485,16 +254,25 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
-    request_result = exchange_request(socket_fd, initial_type, request_id,
-                                      initial_payload, initial_payload_length,
-                                      expected_initial_type,
-                                      initial_type == MSG_CONNECT
-                                          ? "CONNECT_RESULT"
-                                          : "RECONNECT_RESULT");
+    request_result = exchange_request_copy(
+        socket_fd, initial_type, request_id, initial_payload,
+        initial_payload_length, expected_initial_type,
+        initial_type == MSG_CONNECT ? "KET NOI" : "KET NOI LAI",
+        initial_response, sizeof(initial_response));
     if (request_result != 0) {
         close(socket_fd);
         logger_close(&client_logger);
         return EXIT_FAILURE;
+    }
+    if (strncmp(initial_response, "OK|", 3U) == 0) {
+        char *separator = strchr(initial_response + 3U, '|');
+        if (separator != NULL &&
+            (size_t)(separator - (initial_response + 3U)) <
+                sizeof(current_participant_id)) {
+            size_t id_length = (size_t)(separator - (initial_response + 3U));
+            memcpy(current_participant_id, initial_response + 3U, id_length);
+            current_participant_id[id_length] = '\0';
+        }
     }
     request_result = synchronize_session(socket_fd, &request_id,
                                          current_room_id);
@@ -507,16 +285,18 @@ int main(int argc, char *argv[])
     for (;;) {
         char command[ROOM_NAME_CAPACITY + 32U];
 
-        printf("\n===== ONLINE AUCTION CLIENT =====\n");
-        printf("1. List rooms\n");
-        printf("2. Join room\n");
-        printf("3. Leave room\n");
-        printf("4. View room state\n");
-        printf("5. Place bid\n");
-        printf("6. View current room\n");
-        printf("7. Reconnect help\n");
-        printf("8. Exit\n");
-        printf("Choose: ");
+        printf("\n** PHIEN DAU GIA TRUC TUYEN **\n");
+        printf("Participant: %s\n", current_participant_id[0] == '\0'
+                                                   ? "da ket noi"
+                                                   : current_participant_id);
+        printf("Vat pham hien tai: %s\n",
+               current_item_name[0] == '\0' ? "chua tham gia dau gia"
+                                            : current_item_name);
+        printf("  1. Danh sach vat pham          5. Dat gia\n");
+        printf("  2. Tham gia dau gia            6. Xem phien hien tai\n");
+        printf("  3. Roi phien dau gia           7. Ket noi lai\n");
+        printf("  4. Thong tin vat pham          8. Thoat\n");
+        printf("Lua chon: ");
         fflush(stdout);
         request_result = read_live_line(socket_fd, command, sizeof(command));
         if (request_result == 0) {
@@ -539,31 +319,30 @@ int main(int argc, char *argv[])
         if (strcmp(command, "1") == 0) {
             request_result = exchange_request(socket_fd, MSG_LIST_ROOMS,
                                               request_id, NULL, 0,
-                                              MSG_ROOM_LIST, "ROOM_LIST");
+                                              MSG_ROOM_LIST, "");
         } else if (strcmp(command, "2") == 0) {
             char room_id[ROOM_ID_CAPACITY];
 
-            printf("[JOIN ROOM]\nRoom ID: ");
+            printf("\nNhap ma vat pham muon dau gia: ");
             fflush(stdout);
             if (read_live_line(socket_fd, room_id, sizeof(room_id)) <= 0) break;
             if (!is_safe_text(room_id, ROOM_ID_CAPACITY, 0)) {
-                printf("Room ID khong hop le.\n");
+            printf("Ma vat pham khong hop le.\n");
                 continue;
             }
-            printf("Joining room %s...\n", room_id);
+            printf("Dang vao phien dau gia vat pham %s...\n", room_id);
             request_result = exchange_request(socket_fd, MSG_JOIN_ROOM,
                                               request_id, room_id,
                                               strlen(room_id),
-                                              MSG_JOIN_RESULT, "JOIN_RESULT");
+                                              MSG_JOIN_RESULT, "KET QUA THAM GIA");
             if (request_result == 0) {
                 (void)snprintf(current_room_id, sizeof(current_room_id),
                                "%s", room_id);
                 current_auction_id[0] = '\0';
-                printf("Successfully joined room %s.\n", room_id);
-                printf("Current room: %s\n", current_room_id);
+                printf("Da vao phien dau gia vat pham %s.\n", room_id);
                 request_result = receive_response(socket_fd, request_id,
                                                   MSG_ROOM_STATE,
-                                                  "ROOM_STATE");
+                                                  "");
                 if (request_result == 0) {
                     request_id++;
                     request_result = request_auction_state(socket_fd,
@@ -571,38 +350,39 @@ int main(int argc, char *argv[])
                                                            current_room_id);
                 }
             } else if (request_result == 1) {
-                printf("Join room failed.\n");
+                printf("Khong the vao phien dau gia.\n");
             }
         } else if (strcmp(command, "3") == 0) {
             char room_id[ROOM_ID_CAPACITY];
 
             if (strcmp(current_room_id, NO_ROOM) == 0) {
-                printf("You are not currently in a room.\n");
+                printf("Ban chua tham gia phien dau gia nao.\n");
                 continue;
             }
-            printf("[LEAVE ROOM]\nLeaving room %s...\n", current_room_id);
+            printf("Dang roi phien dau gia vat pham %s...\n",
+                   current_item_name[0] == '\0' ? current_room_id : current_item_name);
             (void)snprintf(room_id, sizeof(room_id), "%s", current_room_id);
             request_result = exchange_request(socket_fd, MSG_LEAVE_ROOM,
                                               request_id, room_id,
                                               strlen(room_id),
                                               MSG_LEAVE_RESULT,
-                                              "LEAVE_RESULT");
+                                              "KET QUA ROI PHIEN");
             if (request_result == 0) {
                 (void)snprintf(current_room_id, sizeof(current_room_id),
                                "%s", NO_ROOM);
+                current_item_name[0] = '\0';
                 current_auction_id[0] = '\0';
                 countdown_active = 0;
                 countdown_last_displayed = UINT64_MAX;
-                printf("Successfully left room %s.\n", room_id);
-                printf("You are not currently in a room.\n");
+                printf("Da roi phien dau gia.\n");
                 request_result = receive_response(socket_fd, request_id,
                                                   MSG_ROOM_STATE,
-                                                  "ROOM_STATE");
+                                                  "");
             }
         } else if (strcmp(command, "4") == 0) {
             char room_id[ROOM_ID_CAPACITY];
 
-            printf("Room ID: ");
+            printf("Nhap ma vat pham: ");
             fflush(stdout);
             if (read_live_line(socket_fd, room_id, sizeof(room_id)) <= 0) {
                 continue;
@@ -610,12 +390,13 @@ int main(int argc, char *argv[])
             request_result = exchange_request(socket_fd, MSG_GET_ROOM_STATE,
                                               request_id, room_id,
                                               strlen(room_id),
-                                              MSG_ROOM_STATE, "ROOM_STATE");
+                                              MSG_ROOM_STATE, "");
         } else if (strcmp(command, "6") == 0) {
             if (strcmp(current_room_id, NO_ROOM) == 0) {
-                printf("You are not currently in a room.\n");
+            printf("Ban chua tham gia phien dau gia nao.\n");
             } else {
-                printf("Current room: %s\n", current_room_id);
+                printf("Trang thai phien cua vat pham %s:\n",
+                       current_item_name[0] == '\0' ? current_room_id : current_item_name);
                 request_result = request_auction_state(socket_fd, request_id,
                                                        current_room_id);
                 if (request_result < 0) {
@@ -626,8 +407,10 @@ int main(int argc, char *argv[])
             }
             continue;
         } else if (strcmp(command, "7") == 0) {
-            printf("Reconnect tu terminal moi:\n");
-            printf("  ./client --reconnect P001 <session-token>\n");
+            printf("De ket noi lai tu terminal moi, chay:\n");
+            printf("  ./client --reconnect %s <session-token>\n",
+                   current_participant_id[0] == '\0'
+                       ? "Pxxx" : current_participant_id);
             continue;
         } else if (strcmp(command, "5") == 0) {
             char amount_text[64];
@@ -636,15 +419,16 @@ int main(int argc, char *argv[])
             int64_t amount;
 
             if (strcmp(current_room_id, NO_ROOM) == 0) {
-                printf("Join a room before placing a bid.\n");
+                printf("Hay tham gia phien dau gia truoc khi dat gia.\n");
                 continue;
             }
             if (current_auction_id[0] == '\0') {
-                printf("Auction state is unavailable. Refresh your room state first.\n");
+                printf("Chua co du lieu phien. Hay tai lai thong tin vat pham.\n");
                 continue;
             }
-            printf("[PLACE BID] Current room: %s, auction: %s\nEnter your bid: ",
-                   current_room_id, current_auction_id);
+            printf("\nVat pham %s | Phien %s\nNhap muc gia (VND): ",
+                   current_item_name[0] == '\0' ? current_room_id : current_item_name,
+                   current_auction_id);
             fflush(stdout);
             if (read_live_line(socket_fd, amount_text,
                                 sizeof(amount_text)) <= 0) {
@@ -656,7 +440,7 @@ int main(int argc, char *argv[])
             if (errno == ERANGE || end == amount_text || *end != '\0' ||
                 amount_text[0] == '-' || amount_text[0] == '+' ||
                 amount <= 0) {
-                printf("INVALID_AMOUNT\n");
+                printf("Gia khong hop le. Hay nhap so nguyen duong.\n");
                 continue;
             }
             if (snprintf(payload, sizeof(payload), "%s|%s|%" PRId64,
@@ -668,14 +452,14 @@ int main(int argc, char *argv[])
             request_result = exchange_request(socket_fd, MSG_PLACE_BID,
                                               request_id, payload,
                                               strlen(payload),
-                                              MSG_BID_RESULT, "BID_RESULT");
+                                              MSG_BID_RESULT, "KET QUA DAT GIA");
             if (request_result == 0) {
-                printf("Bid accepted!\n");
+                printf("Dat gia thanh cong.\n");
             } else if (request_result == 1) {
-                printf("Bid rejected.\n");
+                printf("Dat gia khong thanh cong. Kiem tra gia toi thieu hoac trang thai phien.\n");
             }
         } else {
-            printf("Lenh khong hop le.\n");
+            printf("Lua chon khong hop le. Vui long chon tu 1 den 8.\n");
             continue;
         }
 

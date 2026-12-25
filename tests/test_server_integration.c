@@ -312,8 +312,8 @@ int main(void)
 
     CHECK(send_request(socket_fd, MSG_LIST_ROOMS, 7U, NULL));
     CHECK(receive_response(socket_fd, 7U, MSG_ROOM_LIST, response));
-    CHECK(strstr(response, "R001|Demo Room\n") != NULL);
-    CHECK(strstr(response, "R002|Practice Room\n") != NULL);
+    CHECK(strstr(response, "R001|Laptop Gaming\n") != NULL);
+    CHECK(strstr(response, "R002|May anh DSLR\n") != NULL);
 
     CHECK(send_request(socket_fd, MSG_CREATE_ROOM, 8U, "Sunday Auction"));
     CHECK(receive_response(socket_fd, 8U, MSG_ERROR, response));
@@ -331,7 +331,7 @@ int main(void)
     CHECK(receive_response(socket_fd, 11U, MSG_JOIN_RESULT, response));
     CHECK(strcmp(response, "OK|R001") == 0);
     CHECK(receive_response(socket_fd, 11U, MSG_ROOM_STATE, response));
-    CHECK(strstr(response, "R001|Demo Room|OPEN|P001|1") != NULL);
+    CHECK(strstr(response, "R001|Laptop Gaming|OPEN|P001|1") != NULL);
     CHECK(send_request(socket_fd, MSG_GET_SESSION_STATE, 104U, NULL));
     CHECK(receive_response(socket_fd, 104U, MSG_SESSION_STATE, response));
     CHECK(strcmp(response, "OK|R001") == 0);
@@ -387,7 +387,7 @@ int main(void)
     CHECK(receive_response(socket_fd, 15U, MSG_LEAVE_RESULT, response));
     CHECK(strcmp(response, "OK|R001") == 0);
     CHECK(receive_response(socket_fd, 15U, MSG_ROOM_STATE, response));
-    CHECK(strstr(response, "R001|Demo Room|OPEN||0") != NULL);
+    CHECK(strstr(response, "R001|Laptop Gaming|OPEN||0") != NULL);
 
     second_socket = connect_to_server(test_port, server_process);
     CHECK(second_socket >= 0);

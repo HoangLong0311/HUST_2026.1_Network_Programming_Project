@@ -15,17 +15,10 @@ timer được xử lý tuần tự trong event loop. Dữ liệu chưa được
 
 ## Cấu trúc mã nguồn
 
-- `common.h`: hằng số protocol, port và message type.
-- `protocol.h`, `protocol.c`: đóng gói/giải mã frame TCP và xử lý partial
-  I/O.
-- `auction_state.h`, `auction_state.c`: quản lý participant, token và phòng
-  trong bộ nhớ, bao gồm membership và `current_room_id`.
-- `auction.h`, `auction.c`: business logic đặt bid, giá tối thiểu, auction
-  state và bid history.
-- `server.c`: socket server, xác thực request và điều phối state.
-- `client.c`: client tương tác dòng lệnh, hỗ trợ connect/reconnect và các lệnh
-  phòng.
-- `logger.h`, `logger.c`: log append-only cho message gửi/nhận và sự kiện lỗi.
+- `include/`: header dùng chung cho protocol, auction state, logger và nghiệp vụ bid.
+- `src/shared/`: triển khai protocol TCP, state/auction và logger.
+- `src/server/`: entry point, xử lý session, bid/timer, transport và header nội bộ server.
+- `src/client/`: entry point, request/session, hiển thị terminal và header nội bộ client.
 - `Makefile`: build chương trình và test.
 - `tests/`: test protocol, state, timer, logger và server integration.
 
@@ -73,14 +66,14 @@ integration test độc lập:
 Trong terminal server hiển thị menu thao tác:
 
 ```text
-===== SERVER MENU =====
-1. Create room
-2. List rooms
-3. Exit
+** QUAN TRI DAU GIA **
+1. Them vat pham dau gia
+2. Xem danh sach vat pham
+3. Dung server
 ```
 
-Chọn `1`, sau đó nhập tên phòng. Phòng được server khởi tạo trực tiếp; client
-không thể tạo phòng qua protocol.
+Chọn `1`, sau đó nhập tên vật phẩm. Server tạo phiên đấu giá cho vật phẩm;
+participant không thể tự tạo vật phẩm qua protocol.
 
 Phòng mới ở trạng thái chờ và chưa đếm ngược. Sau mỗi bid hợp lệ, server đặt
 deadline mới từ thời điểm nhận bid cộng 5 phút; bid hợp lệ tiếp theo lại gia hạn
@@ -101,9 +94,10 @@ Server chỉ gửi cảnh báo khi còn 30 giây và 10 giây, không gửi cậ
 mỗi giây. Client dùng snapshot thời gian từ server để tự hiển thị đếm ngược cục bộ.
 Thành viên vừa JOIN hoặc RECONNECT được gửi snapshot thời gian hiện tại; nếu phiên đã kết
 thúc, participant reconnect vào membership cũ được gửi lại kết quả. Sau CONNECT
-hoặc RECONNECT, client gọi `GET_SESSION_STATE`; nếu đang ở phòng, client gọi tiếp
-`GET_AUCTION_STATE` để khôi phục phòng, giá, người dẫn đầu, trạng thái và thời
-gian còn lại. Vì vậy người JOIN muộn không phải chờ bid tiếp theo mới biết giá.
+hoặc RECONNECT, client gọi `GET_SESSION_STATE`; nếu đang tham gia phiên, client
+gọi `GET_ROOM_STATE` để lấy tên vật phẩm rồi gọi `GET_AUCTION_STATE` để khôi
+phục giá, người dẫn đầu, trạng thái và thời gian còn lại. Vì vậy người JOIN muộn
+không phải chờ bid tiếp theo mới biết giá.
 
 Terminal 2:
 
@@ -111,7 +105,8 @@ Terminal 2:
 ./client Alice
 ```
 
-Client kết nối tới `127.0.0.1:8080`, gửi `CONNECT` và in kết quả:
+Client kết nối tới `127.0.0.1:8080`, gửi `CONNECT` và hiển thị participant ID
+cùng session token để có thể kết nối lại:
 
 ```text
 CONNECT_RESULT: OK|P001|<session-token>
@@ -134,15 +129,11 @@ exit
 Hoặc dùng menu tương tác:
 
 ```text
-===== ONLINE AUCTION CLIENT =====
-1. List rooms
-2. Join room
-3. Leave room
-4. View room state
-5. Place bid
-6. View current room
-7. Reconnect help
-8. Exit
+** PHIEN DAU GIA TRUC TUYEN **
+1. Danh sach vat pham          5. Dat gia
+2. Tham gia dau gia            6. Xem phien hien tai
+3. Roi phien dau gia           7. Ket noi lai
+4. Thong tin vat pham          8. Thoat
 ```
 
 Khi join thành công, server trả `JOIN_RESULT` rồi `ROOM_STATE`. Client chỉ
@@ -152,8 +143,9 @@ Trong menu `Place bid`, client chỉ yêu cầu nhập số tiền; room ID lấ
 hiện tại và auction ID lấy từ `AUCTION_STATE`. Nếu chưa tham gia phòng, client
 từ chối đặt giá và không gửi request.
 
-Server khởi tạo sẵn `R001|Demo Room` và `R002|Practice Room`. Mỗi phòng mới
-được cấp ID tăng dần; tên phòng trùng bị từ chối. Participant, token và phòng
+Server khởi tạo sẵn vật phẩm `R001|Laptop Gaming` và
+`R002|May anh DSLR`. Mỗi phiên đấu giá mới
+được cấp ID tăng dần; tên vật phẩm trùng bị từ chối. Participant, token và phòng
 chỉ tồn tại trong bộ nhớ và mất khi server khởi động lại.
 
 ## Log giao tiếp
@@ -276,7 +268,8 @@ Các mã lỗi chính gồm:
 - `INTERNAL_ERROR`
 
 Tên participant và tên phòng phải là ASCII in được, không chứa `|`, CR hoặc
-LF, và phải nằm trong giới hạn buffer được định nghĩa ở `auction_state.h`.
+LF, và phải nằm trong giới hạn buffer được định nghĩa ở
+`include/auction_state.h`.
 
 ## Giới hạn và lưu ý bảo mật
 
