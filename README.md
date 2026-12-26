@@ -19,6 +19,7 @@ timer được xử lý tuần tự trong event loop. Dữ liệu chưa được
 - `src/shared/`: triển khai protocol TCP, state/auction và logger.
 - `src/server/`: entry point, xử lý session, bid/timer, transport và header nội bộ server.
 - `src/client/`: entry point, request/session, hiển thị terminal và header nội bộ client.
+- `tools/bid_race_demo.c`: tạo nhiều client cùng gửi một mức bid để quan sát tranh chấp.
 - `Makefile`: build chương trình và test.
 - `tests/`: test protocol, state, timer, logger và server integration.
 
@@ -36,6 +37,7 @@ Các target riêng:
 ```bash
 make server
 make client
+make tools/bid_race_demo
 make clean
 ```
 
@@ -45,6 +47,24 @@ timer, kết quả và che token trong log. Test integration khởi chạy serve
 port được hệ điều hành cấp và kết nối nhiều client thật; kết quả G7 gồm trường
 hợp có người thắng, phòng chưa có bid không tự kết thúc, bid sau hạn và reconnect
 sau khi kết thúc.
+
+### Demo nhiều client gửi bid sát nhau
+
+Chạy server, sau đó mở terminal khác và chạy:
+
+```bash
+./tools/bid_race_demo 8080 R001 8
+```
+
+Công cụ tạo 8 participant, cho cùng tham gia `R001`, đọc giá tối thiểu hiện tại
+rồi đồng bộ gửi cùng một mức bid. Kết quả in cho từng client, độ trễ phản hồi
+và số bid được chấp nhận/từ chối. Khi phiên còn mở và bid history chưa đầy,
+kỳ vọng đúng một bid được chấp nhận; các bid bằng nhau còn lại bị từ chối với
+mức tối thiểu mới. Số client có thể đặt từ 2 đến 32.
+
+Mỗi lần chạy tạo participant mới. Server giữ participant trong RAM kể cả sau
+khi demo kết thúc, nên khởi động lại server trước các lượt demo lặp lại để
+không chạm giới hạn 64 participant.
 
 ## Chạy chương trình
 

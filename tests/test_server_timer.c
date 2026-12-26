@@ -28,6 +28,13 @@ struct observed_events {
 static struct observed_events observed[3];
 static char last_response[PROTOCOL_MAX_PAYLOAD + 1U];
 
+/**
+ * @function record_event: Ghi nhận sự kiện timer và từ chối sai phòng/lặp kết quả.
+ * @param fd: Socket nhận message.
+ * @param msg: Header message cần phân loại.
+ * @param payload: Payload đã chuyển thành chuỗi.
+ * @return: 1 nếu sự kiện hợp lệ/không thuộc nhóm theo dõi, 0 nếu sai định tuyến.
+ */
 static int record_event(int fd, const struct message *msg, const char *payload)
 {
     size_t i;
@@ -50,6 +57,11 @@ static int record_event(int fd, const struct message *msg, const char *payload)
     return 0;
 }
 
+/**
+ * @function start_server: Fork server kiểm thử với cổng tự chọn và timer ngắn.
+ * @param output_fd: Nơi nhận pipe đọc stdout để lấy cổng server.
+ * @return: PID tiến trình server con, hoặc -1 nếu tạo pipe/fork thất bại.
+ */
 static pid_t start_server(int *output_fd)
 {
     int output_pipe[2];
@@ -70,6 +82,11 @@ static pid_t start_server(int *output_fd)
     return child;
 }
 
+/**
+ * @function read_port: Đọc dòng khởi động server và trích xuất cổng TCP.
+ * @param fd: File descriptor stdout của server con.
+ * @return: Cổng hợp lệ, hoặc -1 nếu hết thời gian/định dạng sai.
+ */
 static int read_port(int fd)
 {
     char line[128];
@@ -90,6 +107,11 @@ static int read_port(int fd)
     return (int)port;
 }
 
+/**
+ * @function connect_client: Kết nối socket kiểm thử đến server loopback.
+ * @param port: Cổng server.
+ * @return: Socket đã kết nối, hoặc -1 nếu thất bại.
+ */
 static int connect_client(int port)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -109,6 +131,14 @@ static int connect_client(int port)
     return fd;
 }
 
+/**
+ * @function send_request: Đóng gói và gửi request giao thức cho test.
+ * @param fd: Socket đích.
+ * @param type: Loại request.
+ * @param id: Mã tương quan.
+ * @param payload: Chuỗi payload.
+ * @return: 1 nếu gửi thành công, 0 nếu giao thức báo lỗi.
+ */
 static int send_request(int fd, uint8_t type, uint32_t id, const char *payload)
 {
     struct message_header header = {PROTOCOL_MAGIC, PROTOCOL_VERSION, type, id,
@@ -116,6 +146,14 @@ static int send_request(int fd, uint8_t type, uint32_t id, const char *payload)
     return send_message(fd, &header, payload) == PROTOCOL_OK;
 }
 
+/**
+ * @function receive_type: Chờ message đúng loại/ID, đồng thời xác minh push timer.
+ * @param fd: Socket cần đọc.
+ * @param type: Loại response mong đợi.
+ * @param id: Mã tương quan mong đợi.
+ * @param expected: Đoạn payload cần có, NULL nếu không cần kiểm tra nội dung.
+ * @return: 1 nếu nhận đúng message, 0 nếu timeout, sai sự kiện hoặc payload.
+ */
 static int receive_type(int fd, uint8_t type, uint32_t id, const char *expected)
 {
     struct message msg;
@@ -134,6 +172,13 @@ static int receive_type(int fd, uint8_t type, uint32_t id, const char *expected)
     return 0;
 }
 
+/**
+ * @function join_room: Gửi yêu cầu tham gia và nhận cả xác nhận lẫn room state.
+ * @param fd: Socket client.
+ * @param id: Request ID.
+ * @param room: Mã phòng.
+ * @return: 1 nếu cả hai response tham gia đều hợp lệ, ngược lại 0.
+ */
 static int join_room(int fd, uint32_t id, const char *room)
 {
     return send_request(fd, MSG_JOIN_ROOM, id, room) &&
@@ -141,6 +186,12 @@ static int join_room(int fd, uint32_t id, const char *room)
            receive_type(fd, MSG_ROOM_STATE, id, room);
 }
 
+/**
+ * @function no_message_for: Xác nhận socket không nhận push trong khoảng chờ.
+ * @param fd: Socket cần theo dõi.
+ * @param timeout_ms: Thời gian chờ tính bằng mili giây.
+ * @return: 1 nếu không có dữ liệu, 0 nếu có dữ liệu hoặc poll lỗi.
+ */
 static int no_message_for(int fd, int timeout_ms)
 {
     struct pollfd descriptor = {fd, POLLIN, 0};
@@ -152,6 +203,11 @@ static int no_message_for(int fd, int timeout_ms)
     return ready == 0;
 }
 
+/**
+ * @function wait_ms: Chờ đủ thời gian, tiếp tục ngủ nếu bị ngắt bởi signal.
+ * @param milliseconds: Khoảng chờ tính bằng mili giây.
+ * @return: Không có.
+ */
 static void wait_ms(long milliseconds)
 {
     struct timespec delay = {
@@ -163,6 +219,10 @@ static void wait_ms(long milliseconds)
     }
 }
 
+/**
+ * @function main: Kiểm thử bid, cảnh báo/hết hạn timer và reconnect qua socket thật.
+ * @return: EXIT_SUCCESS nếu các sự kiện timer và phạm vi broadcast đúng; nếu không EXIT_FAILURE.
+ */
 int main(void)
 {
     int output = -1, alice = -1, bob = -1, carol = -1, rogue = -1;
@@ -194,8 +254,8 @@ int main(void)
     strcpy(reconnect_payload, last_response + 3);
     CHECK(send_request(carol, MSG_CONNECT, 3U, "Carol"));
     CHECK(receive_type(carol, MSG_CONNECT_RESULT, 3U, "OK|P003|"));
-    /* A peer leaving a header incomplete must not block the other clients;
-       once the invalid header is complete, only that peer is disconnected. */
+    /* Client để header chưa hoàn chỉnh không được chặn client khác; khi header
+       sai đã đủ byte, chỉ kết nối đó bị đóng. */
     CHECK(send(rogue, bad_header + 1U, sizeof(bad_header) - 1U, 0) ==
           (ssize_t)(sizeof(bad_header) - 1U));
     CHECK(recv(rogue, &byte, 1U, 0) == 0);

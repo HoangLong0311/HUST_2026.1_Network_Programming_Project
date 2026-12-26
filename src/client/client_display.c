@@ -7,6 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+/**
+ * @function split_payload_fields: Tách payload tại dấu '|' thành các trường.
+ * @param text: Chuỗi payload bị sửa tại vị trí dấu phân cách.
+ * @param fields: Mảng nhận con trỏ đến các trường.
+ * @param capacity: Số phần tử tối đa của mảng.
+ * @return: Số trường tách được; capacity + 1 nếu payload vượt sức chứa.
+ */
 static size_t split_payload_fields(char *text, char **fields, size_t capacity)
 {
     size_t count = 0;
@@ -15,8 +22,10 @@ static size_t split_payload_fields(char *text, char **fields, size_t capacity)
     if (capacity == 0U) {
         return 0U;
     }
+    /* Tách tại chỗ để các nhánh formatter tham chiếu trực tiếp từng trường. */
     fields[count++] = text;
     for (cursor = text; *cursor != '\0'; cursor++) {
+        /* Nếu quá sức chứa, báo riêng để caller không dùng danh sách thiếu trường. */
         if (*cursor == '|') {
             *cursor = '\0';
             if (count == capacity) {
@@ -28,6 +37,11 @@ static size_t split_payload_fields(char *text, char **fields, size_t capacity)
     return count;
 }
 
+/**
+ * @function print_money_text: Định dạng chuỗi số tiền với dấu phân cách hàng nghìn.
+ * @param amount: Chuỗi số nguyên có thể có dấu âm.
+ * @return: Không có.
+ */
 static void print_money_text(const char *amount)
 {
     size_t length = strlen(amount);
@@ -36,6 +50,7 @@ static void print_money_text(const char *amount)
     if (index != 0U) {
         putchar('-');
     }
+    /* Dấu chấm được chèn mỗi ba chữ số tính từ phải để nhóm hàng nghìn. */
     for (; index < length; index++) {
         putchar(amount[index]);
         if (index + 1U < length && (length - index - 1U) % 3U == 0U) {
@@ -45,6 +60,11 @@ static void print_money_text(const char *amount)
     printf(" VND");
 }
 
+/**
+ * @function print_remaining_ms: Chuyển mili giây thành phút:giây để hiển thị.
+ * @param value: Chuỗi số mili giây cần đọc.
+ * @return: Không có; hiển thị giá trị hoặc trạng thái không rõ nếu dữ liệu sai.
+ */
 static void print_remaining_ms(const char *value)
 {
     char *end;
@@ -53,6 +73,7 @@ static void print_remaining_ms(const char *value)
 
     errno = 0;
     milliseconds = strtoull(value, &end, 10);
+    /* Không định dạng dữ liệu số sai thành một thời lượng có vẻ hợp lệ. */
     if (errno == ERANGE || end == value || *end != '\0') {
         printf("khong ro");
         return;
@@ -61,12 +82,18 @@ static void print_remaining_ms(const char *value)
     printf("%02llu:%02llu", seconds / 60U, seconds % 60U);
 }
 
+/**
+ * @function print_room_list: Duyệt payload nhiều dòng và trình bày danh sách vật phẩm.
+ * @param payload: Payload danh sách, mỗi dòng có mã và tên phân cách bằng '|'.
+ * @return: Không có.
+ */
 static void print_room_list(char *payload)
 {
     char *line = payload;
 
     printf("\n** DANH SACH VAT PHAM **\n");
     printf("  %-12s  %-30s\n", "MA VAT PHAM", "TEN VAT PHAM");
+    /* Mỗi dòng payload đại diện một vật phẩm; cắt newline và delimiter tại chỗ. */
     while (*line != '\0') {
         char *line_end = strchr(line, '\n');
         char *separator;
@@ -89,6 +116,11 @@ static void print_room_list(char *payload)
     }
 }
 
+/**
+ * @function client_print_payload: Phân tích trường theo loại message và trình bày kết quả.
+ * @param message: Frame nhận từ server.
+ * @return: Không có; cập nhật tên vật phẩm hiện tại khi nhận ROOM_STATE hợp lệ.
+ */
 void client_print_payload(const struct message *message)
 {
     char text[PROTOCOL_MAX_PAYLOAD + 1U];
@@ -98,6 +130,7 @@ void client_print_payload(const struct message *message)
     memcpy(text, message->payload, message->header.payload_length);
     text[message->header.payload_length] = '\0';
 
+    /* Chọn formatter theo message type vì cấu trúc trường khác nhau giữa loại. */
     if (message->header.type == MSG_ROOM_LIST) {
         print_room_list(text);
         return;
@@ -135,6 +168,7 @@ void client_print_payload(const struct message *message)
         return;
     }
     if (message->header.type == MSG_ROOM_STATE && count == 5U) {
+        /* Chỉ cập nhật tên vật phẩm khi snapshot thuộc phòng client đang theo dõi. */
         if (strcmp(fields[0], current_room_id) == 0) {
             (void)snprintf(current_item_name, sizeof(current_item_name),
                            "%s", fields[1]);
@@ -168,6 +202,7 @@ void client_print_payload(const struct message *message)
             int64_t minimum_value;
             char minimum[64];
 
+            /* Client chỉ trình bày ngưỡng; server vẫn là nơi xác nhận bid cuối cùng. */
             if (*end_current == '\0' && *end_increment == '\0' &&
                 current <= INT64_MAX - increment &&
                 strcmp(fields[2], "ENDED") != 0) {

@@ -25,10 +25,16 @@ uint64_t countdown_deadline_ms;
 uint64_t countdown_last_displayed = UINT64_MAX;
 int countdown_active;
 
+/**
+ * @function monotonic_ms: Đọc đồng hồ đơn điệu theo mili giây.
+ * @param value: Nơi nhận thời điểm hiện tại.
+ * @return: 0 nếu đọc thành công, -1 nếu clock lỗi hoặc giá trị tràn.
+ */
 static int monotonic_ms(uint64_t *value)
 {
     struct timespec now;
 
+    /* Dùng clock monotonic để countdown không nhảy khi giờ hệ thống đổi. */
     if (value == NULL || clock_gettime(CLOCK_MONOTONIC, &now) != 0 ||
         now.tv_sec < 0 ||
         (uint64_t)now.tv_sec > (UINT64_MAX - 999U) / 1000U) {
@@ -39,10 +45,16 @@ static int monotonic_ms(uint64_t *value)
     return 0;
 }
 
+/**
+ * @function set_countdown: Chuyển thời lượng còn lại thành deadline cục bộ.
+ * @param remaining_ms: Số mili giây server báo còn lại.
+ * @return: Không có; tắt đếm ngược nếu không tạo được deadline an toàn.
+ */
 static void set_countdown(uint64_t remaining_ms)
 {
     uint64_t now;
 
+    /* Không tạo deadline nếu phép cộng tràn; khi đó timer local phải tắt. */
     if (monotonic_ms(&now) != 0 ||
         now > UINT64_MAX - remaining_ms) {
         countdown_active = 0;
@@ -53,6 +65,13 @@ static void set_countdown(uint64_t remaining_ms)
     countdown_last_displayed = UINT64_MAX;
 }
 
+/**
+ * @function parse_u64_field: Tách và chuyển một trường số không dấu trong payload.
+ * @param text: Payload có các trường ngăn cách bằng '|'; hàm có thể sửa chuỗi.
+ * @param field_index: Chỉ số trường cần đọc, bắt đầu từ 0.
+ * @param value: Nơi nhận số đã chuyển đổi.
+ * @return: 0 nếu trường là số hợp lệ, -1 nếu thiếu trường hoặc sai định dạng.
+ */
 static int parse_u64_field(char *text, size_t field_index, uint64_t *value)
 {
     char *field = text;
@@ -60,6 +79,7 @@ static int parse_u64_field(char *text, size_t field_index, uint64_t *value)
     char *end;
     unsigned long long parsed;
 
+    /* Bỏ qua đúng số dấu phân cách để lấy trường được chỉ định. */
     for (index = 0; index < field_index; index++) {
         field = strchr(field, '|');
         if (field == NULL) {
@@ -68,12 +88,14 @@ static int parse_u64_field(char *text, size_t field_index, uint64_t *value)
         field++;
     }
     end = strchr(field, '|');
+    /* Cắt trường tại delimiter để strtoull không tiêu thụ phần tiếp theo. */
     if (end != NULL) {
         *end = '\0';
     }
     if (*field == '\0') {
         return -1;
     }
+    /* Chỉ chấp nhận chữ số trước chuyển đổi để loại dấu và khoảng trắng. */
     for (end = field; *end != '\0'; end++) {
         if (*end < '0' || *end > '9') {
             return -1;
@@ -88,17 +110,25 @@ static int parse_u64_field(char *text, size_t field_index, uint64_t *value)
     return 0;
 }
 
+/**
+ * @function update_countdown_from_message: Đồng bộ timer local theo thông điệp server.
+ * @param message: Thông điệp trạng thái, cập nhật timer hoặc kết quả kết thúc.
+ * @return: Không có; kết quả kết thúc tắt timer, trạng thái hợp lệ đặt deadline mới.
+ */
 void update_countdown_from_message(const struct message *message)
 {
     char payload[PROTOCOL_MAX_PAYLOAD + 1U];
     uint64_t remaining;
     size_t field_index;
 
+    /* Kết quả cuối dừng countdown ngay cả khi còn snapshot thời gian cũ. */
     if (message->header.type == MSG_AUCTION_RESULT) {
+        /* Kết quả kết thúc thay thế mọi snapshot timer nhận trước đó. */
         countdown_active = 0;
         countdown_last_displayed = UINT64_MAX;
         return;
     }
+    /* Mỗi loại message đặt remaining_ms ở vị trí khác nhau trong payload. */
     if (message->header.type == MSG_AUCTION_STATE) {
         const char *auction_id;
         const char *field_end;
@@ -124,12 +154,14 @@ void update_countdown_from_message(const struct message *message)
         }
         memcpy(current_auction_id, auction_id, auction_id_length);
         current_auction_id[auction_id_length] = '\0';
+        /* AUCTION_STATE đặt số mili giây còn lại tại trường thứ 5. */
         field_index = 5U;
     } else if (message->header.type == MSG_TIME_UPDATE) {
         field_index = 2U;
     } else {
         return;
     }
+    /* Thêm NUL vào bản sao để parser chuỗi không đọc ra ngoài payload frame. */
     memcpy(payload, message->payload, message->header.payload_length);
     payload[message->header.payload_length] = '\0';
     if (parse_u64_field(payload, field_index, &remaining) == 0) {
@@ -137,6 +169,10 @@ void update_countdown_from_message(const struct message *message)
     }
 }
 
+/**
+ * @function print_countdown_if_changed: Tính giây còn lại và chỉ xử lý khi giá trị đổi.
+ * @return: Không có.
+ */
 void print_countdown_if_changed(void)
 {
     uint64_t now;
@@ -146,6 +182,7 @@ void print_countdown_if_changed(void)
     if (!countdown_active || monotonic_ms(&now) != 0) {
         return;
     }
+    /* Khi qua deadline clamp về 0; làm tròn lên để UI không hiện 0 quá sớm. */
     remaining_ms = now >= countdown_deadline_ms
                        ? 0U
                        : countdown_deadline_ms - now;
@@ -158,6 +195,13 @@ void print_countdown_if_changed(void)
     fflush(stdout);
 }
 
+/**
+ * @function is_safe_text: Kiểm tra chuỗi đầu vào có an toàn cho payload hay không.
+ * @param text: Chuỗi cần xác thực.
+ * @param maximum_length: Dung lượng trường đích bao gồm NUL.
+ * @param allow_empty: Cho phép chuỗi rỗng nếu khác 0.
+ * @return: 1 nếu chuỗi nằm trong giới hạn và không chứa ký tự điều khiển/dấu '|'.
+ */
 int is_safe_text(const char *text, size_t maximum_length, int allow_empty)
 {
     const unsigned char *character = (const unsigned char *)text;
@@ -166,6 +210,7 @@ int is_safe_text(const char *text, size_t maximum_length, int allow_empty)
     if ((!allow_empty && length == 0) || length >= maximum_length) {
         return 0;
     }
+    /* Chuỗi an toàn không chứa ký tự điều khiển hoặc delimiter của protocol. */
     while (*character != '\0') {
         if (*character < 0x20U || *character > 0x7eU ||
             *character == (unsigned char)'|') {
@@ -176,6 +221,11 @@ int is_safe_text(const char *text, size_t maximum_length, int allow_empty)
     return 1;
 }
 
+/**
+ * @function print_usage: Hiển thị cú pháp chạy client.
+ * @param program: Tên chương trình dùng trong hướng dẫn.
+ * @return: Không có.
+ */
 static void print_usage(const char *program)
 {
     fprintf(stderr, "Su dung:\n");
@@ -183,6 +233,12 @@ static void print_usage(const char *program)
     fprintf(stderr, "  %s --reconnect P001 SESSION_TOKEN\n", program);
 }
 
+/**
+ * @function main: Kết nối server, xác thực phiên và điều phối lệnh người dùng.
+ * @param argc: Số lượng đối số dòng lệnh.
+ * @param argv: Tên tham gia hoặc cặp mã phiên/token reconnect.
+ * @return: EXIT_SUCCESS khi thoát bình thường, EXIT_FAILURE nếu kết nối/giao thức lỗi.
+ */
 int main(int argc, char *argv[])
 {
     int socket_fd;
@@ -198,6 +254,7 @@ int main(int argc, char *argv[])
 
     (void)snprintf(current_room_id, sizeof(current_room_id), "%s", NO_ROOM);
 
+    /* Chọn một trong hai handshake: tạo participant mới hoặc khôi phục session. */
     if (argc == 2) {
         if (strcmp(argv[1], "--reconnect") == 0 ||
             !is_safe_text(argv[1], PARTICIPANT_NAME_CAPACITY, 0)) {
@@ -229,6 +286,7 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /* Lỗi gửi trên socket được xử lý qua return code thay vì signal kết thúc client. */
     signal(SIGPIPE, SIG_IGN);
     (void)setvbuf(stdin, NULL, _IONBF, 0);
     if (logger_open(&client_logger, "auction.log", "CLIENT") != 0) {
@@ -254,6 +312,7 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /* Hoàn tất xác thực ban đầu trước khi dùng request ID cho các thao tác menu. */
     request_result = exchange_request_copy(
         socket_fd, initial_type, request_id, initial_payload,
         initial_payload_length, expected_initial_type,
@@ -264,6 +323,7 @@ int main(int argc, char *argv[])
         logger_close(&client_logger);
         return EXIT_FAILURE;
     }
+    /* Lưu participant ID để hiển thị và dựng lệnh reconnect cho phiên này. */
     if (strncmp(initial_response, "OK|", 3U) == 0) {
         char *separator = strchr(initial_response + 3U, '|');
         if (separator != NULL &&
@@ -282,6 +342,7 @@ int main(int argc, char *argv[])
         return EXIT_FAILURE;
     }
 
+    /* Mỗi vòng chỉ đọc một lệnh; notification vẫn được xử lý bên trong read_live_line. */
     for (;;) {
         char command[ROOM_NAME_CAPACITY + 32U];
 
@@ -315,6 +376,7 @@ int main(int argc, char *argv[])
             break;
         }
 
+        /* ID tăng theo từng request để response không bị ghép nhầm. */
         request_id++;
         if (strcmp(command, "1") == 0) {
             request_result = exchange_request(socket_fd, MSG_LIST_ROOMS,
@@ -335,6 +397,7 @@ int main(int argc, char *argv[])
                                               request_id, room_id,
                                               strlen(room_id),
                                               MSG_JOIN_RESULT, "KET QUA THAM GIA");
+            /* Server xác nhận join trước; sau đó lấy room state và auction snapshot. */
             if (request_result == 0) {
                 (void)snprintf(current_room_id, sizeof(current_room_id),
                                "%s", room_id);
@@ -355,6 +418,7 @@ int main(int argc, char *argv[])
         } else if (strcmp(command, "3") == 0) {
             char room_id[ROOM_ID_CAPACITY];
 
+            /* Không gửi lệnh leave nếu client chưa có membership hiện tại. */
             if (strcmp(current_room_id, NO_ROOM) == 0) {
                 printf("Ban chua tham gia phien dau gia nao.\n");
                 continue;
@@ -435,6 +499,7 @@ int main(int argc, char *argv[])
                 continue;
             }
 
+            /* Từ chối số có ký tự thừa hoặc dấu để payload bid có biểu diễn duy nhất. */
             errno = 0;
             amount = strtoll(amount_text, &end, 10);
             if (errno == ERANGE || end == amount_text || *end != '\0' ||
@@ -449,6 +514,7 @@ int main(int argc, char *argv[])
                 printf("Payload khong hop le.\n");
                 continue;
             }
+            /* Chỉ server là nguồn quyết định cuối cùng về mức giá và thứ tự bid. */
             request_result = exchange_request(socket_fd, MSG_PLACE_BID,
                                               request_id, payload,
                                               strlen(payload),

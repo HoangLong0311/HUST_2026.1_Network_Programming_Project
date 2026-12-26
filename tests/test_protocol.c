@@ -10,6 +10,10 @@
 #include <time.h>
 #include <unistd.h>
 
+/**
+ * @function test_header_encoding: Kiểm tra mã hóa/giải mã trường header và magic.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_header_encoding(void)
 {
     const struct message_header header = {
@@ -32,6 +36,10 @@ static void test_header_encoding(void)
     assert(decode_header(encoded, &decoded) == PROTOCOL_ERROR);
 }
 
+/**
+ * @function test_message_round_trip: Kiểm tra gửi rồi nhận nguyên vẹn một frame.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_message_round_trip(void)
 {
     const char payload[] = "P001|session-token";
@@ -53,6 +61,10 @@ static void test_message_round_trip(void)
     close(sockets[1]);
 }
 
+/**
+ * @function test_header_limits_and_validation: Kiểm tra giới hạn payload và header sai định dạng.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_header_limits_and_validation(void)
 {
     struct message_header header = {
@@ -75,7 +87,7 @@ static void test_header_limits_and_validation(void)
     header.payload_length = PROTOCOL_MAX_PAYLOAD + 1U;
     assert(encode_header(&header, encoded) == PROTOCOL_ERROR);
 
-    /* 4097 in network byte order must be rejected on decode as well. */
+    /* Giá trị 4097 theo byte order mạng cũng phải bị từ chối khi giải mã. */
     encoded[8] = 0U; encoded[9] = 0U; encoded[10] = 0x10U; encoded[11] = 1U;
     assert(decode_header(encoded, &decoded) == PROTOCOL_ERROR);
     encoded[11] = 0U;
@@ -89,6 +101,10 @@ static void test_header_limits_and_validation(void)
     assert(decode_header(encoded, &decoded) == PROTOCOL_ERROR);
 }
 
+/**
+ * @function test_fragmented_frame: Kiểm tra bộ nhận chờ đủ frame khi byte đến rời rạc.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_fragmented_frame(void)
 {
     const char payload[] = "fragmented";
@@ -131,6 +147,10 @@ static void test_fragmented_frame(void)
     assert(WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS);
 }
 
+/**
+ * @function test_coalesced_frames: Kiểm tra nhận liên tiếp hai frame được gửi liền nhau.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_coalesced_frames(void)
 {
     const struct message_header first = {
@@ -159,6 +179,10 @@ static void test_coalesced_frames(void)
     close(sockets[1]);
 }
 
+/**
+ * @function test_eof_and_truncated_frames: Phân biệt peer đóng sạch với frame bị cắt cụt.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_eof_and_truncated_frames(void)
 {
     const struct message_header header = {
@@ -195,6 +219,10 @@ static void test_eof_and_truncated_frames(void)
     close(sockets[1]);
 }
 
+/**
+ * @function test_maximum_payload: Kiểm tra gửi nhận payload tối đa và từ chối con trỏ thiếu.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_maximum_payload(void)
 {
     struct message_header header = {
@@ -219,9 +247,13 @@ static void test_maximum_payload(void)
     close(sockets[1]);
 }
 
+/**
+ * @function main: Chạy các kiểm tra đóng gói và truyền frame Protocol V1.
+ * @return: 0 khi các kiểm tra hoàn tất; assertion dừng tiến trình nếu phát hiện sai lệch.
+ */
 int main(void)
 {
-    /* Bound the runtime if a regression causes a blocking receive. */
+    /* Giới hạn thời gian chạy nếu lỗi hồi quy khiến thao tác nhận bị treo. */
     alarm(10);
     test_header_encoding();
     test_message_round_trip();

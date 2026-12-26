@@ -26,6 +26,10 @@
         }                                                                       \
     } while (0)
 
+/**
+ * @function wait_before_retry: Chờ ngắn giữa các lần thử kết nối server con.
+ * @return: Không có.
+ */
 static void wait_before_retry(void)
 {
     const struct timespec delay = {0, 20L * 1000L * 1000L};
@@ -33,12 +37,23 @@ static void wait_before_retry(void)
     (void)nanosleep(&delay, NULL);
 }
 
+/**
+ * @function server_is_running: Kiểm tra PID server con còn tồn tại.
+ * @param server_process: PID cần kiểm tra.
+ * @return: 1 nếu tiến trình còn tồn tại, 0 nếu không.
+ */
 static int server_is_running(pid_t server_process)
 {
-    /* Do not reap the child here: cleanup must not signal a recycled PID. */
+    /* Không thu hồi tiến trình ở đây để cleanup không gửi signal nhầm PID tái sử dụng. */
     return kill(server_process, 0) == 0;
 }
 
+/**
+ * @function connect_to_server: Thử kết nối loopback có giới hạn đến server vừa chạy.
+ * @param port: Cổng server.
+ * @param server_process: PID dùng phát hiện server đã thoát.
+ * @return: Socket đã kết nối, hoặc -1 sau lỗi/hết số lần thử.
+ */
 static int connect_to_server(uint16_t port, pid_t server_process)
 {
     struct sockaddr_in address;
@@ -78,6 +93,14 @@ static int connect_to_server(uint16_t port, pid_t server_process)
     return -1;
 }
 
+/**
+ * @function send_request: Tạo header và gửi request tích hợp.
+ * @param socket_fd: Socket đích.
+ * @param type: Loại request.
+ * @param request_id: ID tương quan.
+ * @param payload: Payload dạng chuỗi hoặc NULL nếu rỗng.
+ * @return: 1 nếu gửi thành công, 0 nếu send_message lỗi.
+ */
 static int send_request(int socket_fd, uint8_t type, uint32_t request_id,
                         const char *payload)
 {
@@ -93,6 +116,14 @@ static int send_request(int socket_fd, uint8_t type, uint32_t request_id,
     return send_message(socket_fd, &header, payload) == PROTOCOL_OK;
 }
 
+/**
+ * @function receive_response: Nhận response đúng ID/type, bỏ qua push timer xen giữa.
+ * @param socket_fd: Socket cần đọc.
+ * @param request_id: ID response cần khớp.
+ * @param expected_type: Loại message mong đợi.
+ * @param response: Vùng đệm nhận payload dạng chuỗi.
+ * @return: 1 nếu response khớp và vừa bộ đệm, 0 nếu sai hoặc nhận lỗi.
+ */
 static int receive_response(int socket_fd, uint32_t request_id,
                             uint8_t expected_type,
                             char response[RESPONSE_CAPACITY])
@@ -114,6 +145,12 @@ static int receive_response(int socket_fd, uint32_t request_id,
     return 1;
 }
 
+/**
+ * @function receive_push: Nhận BID_UPDATE không gắn request sau khi bỏ push timer.
+ * @param socket_fd: Socket cần đọc.
+ * @param response: Vùng đệm nhận payload.
+ * @return: 1 nếu nhận đúng push BID_UPDATE, 0 nếu loại/độ dài sai hoặc I/O lỗi.
+ */
 static int receive_push(int socket_fd, char response[RESPONSE_CAPACITY])
 {
     struct message message;
@@ -133,6 +170,13 @@ static int receive_push(int socket_fd, char response[RESPONSE_CAPACITY])
     return 1;
 }
 
+/**
+ * @function parse_session: Tách mã người tham gia và token từ kết quả CONNECT.
+ * @param response: Payload dạng OK|participant_id|token.
+ * @param participant_id: Vùng đệm nhận mã phiên.
+ * @param token: Vùng đệm nhận token.
+ * @return: 1 nếu payload có đúng cấu trúc và vừa hai vùng đệm, ngược lại 0.
+ */
 static int parse_session(const char *response,
                          char participant_id[PARTICIPANT_ID_CAPACITY],
                          char token[SESSION_TOKEN_CAPACITY])
@@ -164,6 +208,11 @@ static int parse_session(const char *response,
     return 1;
 }
 
+/**
+ * @function start_server: Chạy server con và chuyển stdout qua pipe.
+ * @param output_fd: Nơi nhận đầu đọc pipe stdout.
+ * @return: PID server con, hoặc -1 nếu pipe/fork thất bại.
+ */
 static pid_t start_server(int *output_fd)
 {
     int output_pipe[2];
@@ -192,6 +241,12 @@ static pid_t start_server(int *output_fd)
     return process_id;
 }
 
+/**
+ * @function read_server_port: Đọc thông báo khởi động và lấy cổng được cấp động.
+ * @param output_fd: Pipe stdout của server.
+ * @param port: Nơi nhận cổng hợp lệ.
+ * @return: 1 nếu đọc/parse thành công, 0 nếu quá hạn hoặc sai định dạng.
+ */
 static int read_server_port(int output_fd, uint16_t *port)
 {
     char line[128];
@@ -230,6 +285,10 @@ static int read_server_port(int output_fd, uint16_t *port)
     return 1;
 }
 
+/**
+ * @function main: Chạy kiểm thử tích hợp kết nối, phiên, phòng, bid và takeover.
+ * @return: EXIT_SUCCESS nếu toàn bộ assertion qua, EXIT_FAILURE tại lỗi đầu tiên.
+ */
 int main(void)
 {
     char response[RESPONSE_CAPACITY];
@@ -297,7 +356,7 @@ int main(void)
     socket_fd = connect_to_server(test_port, server_process);
     CHECK(socket_fd >= 0);
     CHECK(send_request(socket_fd, MSG_RECONNECT, 5U, reconnect_payload));
-    /* Discard the response, then retry with the last token the client kept. */
+    /* Bỏ response này rồi thử lại bằng token gần nhất client còn giữ. */
     CHECK(shutdown(socket_fd, SHUT_WR) == 0);
     CHECK(receive_response(socket_fd, 5U, MSG_RECONNECT_RESULT, response));
     (void)close(socket_fd);
@@ -339,8 +398,8 @@ int main(void)
     CHECK(receive_response(socket_fd, 105U, MSG_ERROR, response));
     CHECK(strcmp(response, "ROOM_MISMATCH") == 0);
 
-    /* An amount whose first 63 characters form 100000 must not be truncated
-       into an accepted bid when a trailing invalid character is present. */
+    /* Không được cắt cụt phần đuôi sai định dạng rồi chấp nhận bid chỉ vì
+       63 ký tự đầu tạo thành số 100000. */
     memcpy(oversized_bid, "R001|A001|", 10U);
     memset(oversized_bid + 10U, '0', 57U);
     memcpy(oversized_bid + 67U, "100000x", 8U);
@@ -401,8 +460,8 @@ int main(void)
     CHECK(strcmp(response, "OK|R001") == 0);
     CHECK(receive_response(second_socket, 17U, MSG_ROOM_STATE, response));
     CHECK(strstr(response, "P002") != NULL);
-    /* A late joiner receives an authoritative snapshot of the G6 bid state,
-       instead of waiting for the next BID_UPDATE. */
+    /* Thành viên vào muộn nhận snapshot bid hiện hành ngay, không phải chờ
+       thông điệp BID_UPDATE tiếp theo. */
     CHECK(send_request(second_socket, MSG_GET_AUCTION_STATE, 108U, "R001"));
     CHECK(receive_response(second_socket, 108U, MSG_AUCTION_STATE, response));
     CHECK(strncmp(response, "R001|A001|RUNNING|100000|P001|",
@@ -434,8 +493,8 @@ int main(void)
     CHECK(receive_response(socket_fd, 21U, MSG_JOIN_RESULT, response));
     CHECK(strcmp(response, "FAIL|ALREADY_IN_ROOM") == 0);
 
-    /* G3 reconnect restores the G5 room membership and exposes the matching
-       G6/G7 snapshot to the replacement client. */
+    /* Reconnect khôi phục membership phòng và gửi snapshot timer/đấu giá tương ứng
+       cho socket thay thế. */
     (void)close(socket_fd);
     socket_fd = connect_to_server(test_port, server_process);
     CHECK(socket_fd >= 0);
@@ -450,8 +509,8 @@ int main(void)
                   strlen("R002|A001|WAITING|0|-1|")) == 0);
     CHECK(strstr(response, "|100000|10000|0") != NULL);
 
-    /* A valid token takes over a still-open/half-open session; an invalid
-       token never gets that privilege. */
+    /* Token hợp lệ có thể tiếp quản phiên còn socket mở/treo; token sai không
+       được phép thực hiện thao tác này. */
     takeover_socket = connect_to_server(test_port, server_process);
     CHECK(takeover_socket >= 0);
     CHECK(send_request(takeover_socket, MSG_RECONNECT, 112U,

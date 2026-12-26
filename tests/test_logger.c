@@ -4,6 +4,14 @@
 #include <stdio.h>
 #include <string.h>
 
+/**
+ * @function log_payload: Tạo header kiểm thử và ghi một payload vào logger.
+ * @param logger: Logger đích.
+ * @param type: Loại thông điệp dùng kiểm tra che token.
+ * @param payload: Nội dung cần ghi.
+ * @param length: Số byte payload.
+ * @return: Không có.
+ */
 static void log_payload(struct logger *logger, uint8_t type,
                         const void *payload, size_t length)
 {
@@ -13,6 +21,10 @@ static void log_payload(struct logger *logger, uint8_t type,
     logger_message(logger, "RECV", &header, payload);
 }
 
+/**
+ * @function main: Kiểm tra che token và escape payload trong log.
+ * @return: 0 khi các kiểm tra hoàn tất; assertion dừng tiến trình nếu phát hiện sai lệch.
+ */
 int main(void)
 {
     static const char malformed[] = "SECRET_MALFORMED";
@@ -31,7 +43,7 @@ int main(void)
     assert(logger.file != NULL);
     logger.component = "TEST";
 
-    /* Redact entire credentials, including malformed payload without '|'. */
+    /* Che toàn bộ thông tin xác thực, kể cả payload lỗi không có dấu '|'. */
     log_payload(&logger, MSG_RECONNECT, malformed, sizeof(malformed) - 1U);
     log_payload(&logger, MSG_RECONNECT, reconnect, sizeof(reconnect) - 1U);
     log_payload(&logger, MSG_CONNECT_RESULT, connect_result,

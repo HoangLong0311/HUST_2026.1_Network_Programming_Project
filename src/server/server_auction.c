@@ -9,6 +9,12 @@
 #include <string.h>
 #include <time.h>
 
+/**
+ * @function participant_in_room: Kiểm tra mã phiên có trong danh sách thành viên.
+ * @param room: Phòng cần tra cứu.
+ * @param participant_id: Mã người tham gia.
+ * @return: 1 nếu là thành viên của phòng, ngược lại 0.
+ */
 int participant_in_room(const struct auction_room *room,
                                const char *participant_id)
 {
@@ -17,6 +23,7 @@ int participant_in_room(const struct auction_room *room,
     if (room == NULL || participant_id == NULL) {
         return 0;
     }
+    /* Danh sách membership là nguồn xác thực cuối cùng cho quyền trong phòng. */
     for (index = 0; index < room->participant_count; index++) {
         if (strcmp(room->participant_ids[index], participant_id) == 0) {
             return 1;
@@ -25,6 +32,15 @@ int participant_in_room(const struct auction_room *room,
     return 0;
 }
 
+/**
+ * @function broadcast_room_event: Gửi sự kiện đến client đang thuộc phòng.
+ * @param room: Phòng nhận sự kiện.
+ * @param type: Loại thông điệp đẩy.
+ * @param payload: Payload sự kiện.
+ * @param clients: Danh sách kết nối cần lọc.
+ * @param client_count: Số kết nối trong danh sách.
+ * @return: Không có.
+ */
 static void broadcast_room_event(const struct auction_room *room, uint8_t type,
                                  const char *payload,
                                  struct client_connection *clients,
@@ -32,6 +48,7 @@ static void broadcast_room_event(const struct auction_room *room, uint8_t type,
 {
     size_t index;
 
+    /* Chỉ đẩy event đến socket có participant đang kết nối và membership khớp. */
     for (index = 0; index < client_count; index++) {
         struct client_connection *client = &clients[index];
         if (client->participant != NULL && client->participant->connected &&
@@ -43,6 +60,14 @@ static void broadcast_room_event(const struct auction_room *room, uint8_t type,
     }
 }
 
+/**
+ * @function process_room_timer: Xử lý hết hạn và phát các mốc cảnh báo của phòng.
+ * @param room: Phòng có timer cần kiểm tra.
+ * @param now: Thời điểm đơn điệu hiện tại.
+ * @param clients: Danh sách client nhận sự kiện.
+ * @param client_count: Số kết nối trong danh sách.
+ * @return: Không có.
+ */
 static void process_room_timer(struct auction_room *room, uint64_t now,
                                struct client_connection *clients,
                                size_t client_count)
@@ -50,9 +75,11 @@ static void process_room_timer(struct auction_room *room, uint64_t now,
     char payload[128];
     uint64_t remaining;
 
+    /* Phòng chưa chạy timer không phát cảnh báo hay kết quả kết thúc. */
     if (!room->timer_active) {
         return;
     }
+    /* Hết hạn được xử lý trước cảnh báo để không phát warning sau kết quả cuối. */
     if (auction_room_expire(room, now)) {
         if (room->has_bid) {
             (void)snprintf(payload, sizeof(payload), "%s|%s|SOLD|%s|%" PRId64,
@@ -67,6 +94,7 @@ static void process_room_timer(struct auction_room *room, uint64_t now,
         return;
     }
     remaining = auction_room_remaining_ms(room, now);
+    /* Mỗi ngưỡng chỉ phát một lần trong một vòng timer; bid mới reset các cờ này. */
     if (!room->warning_30_sent && remaining <= 30000U) {
         (void)snprintf(payload, sizeof(payload), "%s|%s|%" PRIu64,
                        room->id, room->auction_id,
@@ -82,16 +110,32 @@ static void process_room_timer(struct auction_room *room, uint64_t now,
     }
 }
 
+/**
+ * @function process_timers: Kiểm tra timer của toàn bộ phòng đấu giá.
+ * @param state: Trạng thái chứa các phòng.
+ * @param now: Thời điểm đơn điệu hiện tại.
+ * @param clients: Danh sách client nhận sự kiện timer.
+ * @param client_count: Số kết nối trong danh sách.
+ * @return: Không có.
+ */
 void process_timers(struct auction_state *state, uint64_t now,
                            struct client_connection *clients,
                            size_t client_count)
 {
     size_t index;
+    /* Timer mỗi phòng độc lập nên quét toàn bộ phòng ở mỗi nhịp server. */
     for (index = 0; index < state->room_count; index++) {
         process_room_timer(&state->rooms[index], now, clients, client_count);
     }
 }
 
+/**
+ * @function send_timer_snapshot: Gửi trạng thái timer/kết quả hiện tại cho client.
+ * @param client: Client vừa vào hoặc khôi phục phiên.
+ * @param state: Trạng thái chứa phòng đang tham gia.
+ * @param now: Thời điểm đơn điệu hiện tại.
+ * @return: Không có; bỏ qua nếu client không có tư cách trong phòng.
+ */
 void send_timer_snapshot(struct client_connection *client,
                                 struct auction_state *state, uint64_t now)
 {
@@ -99,6 +143,7 @@ void send_timer_snapshot(struct client_connection *client,
     char payload[128];
     uint64_t remaining;
 
+    /* Snapshot chỉ gửi cho participant còn thuộc đúng phòng hiện tại. */
     if (client->participant == NULL ||
         (room = auction_room_find(state, client->participant->current_room_id)) == NULL ||
         !participant_in_room(room, client->participant->id)) {
@@ -127,6 +172,14 @@ void send_timer_snapshot(struct client_connection *client,
     }
 }
 
+/**
+ * @function broadcast_bid_update: Phát giá dẫn đầu mới cho thành viên của phòng.
+ * @param room: Phòng vừa nhận giá mới.
+ * @param state: Trạng thái server hiện tại.
+ * @param clients: Danh sách kết nối cần lọc.
+ * @param client_count: Số kết nối trong danh sách.
+ * @return: Không có.
+ */
 static void broadcast_bid_update(struct auction_room *room,
                                  const struct auction_state *state,
                                  struct client_connection *clients,
@@ -136,6 +189,7 @@ static void broadcast_bid_update(struct auction_room *room,
     int written;
     size_t index;
 
+    /* Một payload chung giúp mọi thành viên thấy cùng giá và người dẫn đầu. */
     written = snprintf(payload, sizeof(payload), "%s|%s|%" PRId64 "|%s",
                        room->id, room->auction_id, room->current_price,
                        room->highest_bidder_id);
@@ -144,6 +198,7 @@ static void broadcast_bid_update(struct auction_room *room,
                      "[BID UPDATE] failed to format broadcast");
         return;
     }
+    /* Lọc socket cũ, ngắt kết nối và membership sai trước khi broadcast. */
     for (index = 0; index < client_count; index++) {
         struct client_connection *client = &clients[index];
 
@@ -163,6 +218,16 @@ static void broadcast_bid_update(struct auction_room *room,
     (void)state;
 }
 
+/**
+ * @function handle_place_bid: Xác thực quyền, định dạng và mức giá rồi cập nhật phiên.
+ * @param socket_fd: Socket client gửi giá.
+ * @param message: Frame chứa mã phòng, phiên đấu và số tiền.
+ * @param state: Trạng thái đấu giá.
+ * @param participant: Người tham gia đặt giá.
+ * @param clients: Danh sách client nhận cập nhật.
+ * @param client_count: Số kết nối trong danh sách.
+ * @return: PROTOCOL_OK khi xử lý và phản hồi thành công, mã lỗi nếu thất bại.
+ */
 int handle_place_bid(int socket_fd, const struct message *message,
                             struct auction_state *state,
                             struct participant *participant,
@@ -183,6 +248,7 @@ int handle_place_bid(int socket_fd, const struct message *message,
     char *digit;
     uint64_t now;
 
+    /* Socket đã mất phiên không được phép thay mặt participant đặt giá. */
     if (participant == NULL || !participant->connected) {
         logger_event(&server_logger, "INFO",
                      "[BID REJECTED] INVALID_PARTICIPANT");
@@ -190,12 +256,14 @@ int handle_place_bid(int socket_fd, const struct message *message,
                          message->header.request_id,
                          "FAIL|INVALID_PARTICIPANT");
     }
+    /* Đọc payload thành chuỗi an toàn rồi tách room, auction và amount. */
     if (payload_to_text(message, text, sizeof(text), 0, 1) != 0) {
         return send_text(socket_fd, MSG_BID_RESULT,
                          message->header.request_id,
                          "FAIL|INVALID_AMOUNT");
     }
 
+    /* Payload bid có ba trường cố định; tách tại chỗ để tránh cấp phát bộ nhớ. */
     parts[0] = text;
     separator = strchr(parts[0], '|');
     if (separator == NULL) {
@@ -234,11 +302,13 @@ int handle_place_bid(int socket_fd, const struct message *message,
     memcpy(amount_text, parts[2], strlen(parts[2]) + 1U);
 
     room = auction_room_find(state, room_id);
+    /* Kiểm tra cả room hiện tại và danh sách thành viên để ngăn giả mạo ID. */
     if (room == NULL) {
         return send_text(socket_fd, MSG_BID_RESULT,
                          message->header.request_id,
                          "FAIL|ROOM_NOT_FOUND");
     }
+    /* Kiểm tra cả room hiện tại lẫn membership để không tin riêng payload client. */
     if (strcmp(participant->current_room_id, NO_ROOM) == 0 ||
         participant->current_room_id[0] == '\0') {
         return send_text(socket_fd, MSG_BID_RESULT,
@@ -261,6 +331,7 @@ int handle_place_bid(int socket_fd, const struct message *message,
                          "FAIL|AUCTION_NOT_FOUND");
     }
 
+    /* Chuyển số sau khi chỉ chấp nhận chữ số; kiểm tra ERANGE và dấu thừa. */
     errno = 0;
     amount = strtoll(amount_text, &end, 10);
     if (errno == ERANGE || end == amount_text || *end != '\0' ||
@@ -271,6 +342,7 @@ int handle_place_bid(int socket_fd, const struct message *message,
                          "FAIL|INVALID_AMOUNT");
     }
 
+    /* Dùng cùng đồng hồ monotonic với deadline để quyết định bid đến đúng hạn. */
     if (monotonic_ms(&now) != 0) {
         return send_text(socket_fd, MSG_BID_RESULT,
                          message->header.request_id, "FAIL|SERVER_ERROR");
@@ -279,8 +351,11 @@ int handle_place_bid(int socket_fd, const struct message *message,
         return send_text(socket_fd, MSG_BID_RESULT,
                          message->header.request_id, "FAIL|SERVER_ERROR");
     }
+    /* Đóng phiên nếu deadline đã qua trước khi xét bid đến trong cùng vòng poll. */
     process_room_timer(room, now, clients, client_count);
+    /* Server xử lý tuần tự: mỗi bid so với giá đã commit bởi bid trước đó. */
     bid_result = auction_place_bid(room, participant->id, amount, &minimum);
+    /* Giá thấp được trả kèm ngưỡng mới để client hiểu kết quả khi tranh bid. */
     if (bid_result == AUCTION_BID_PRICE_TOO_LOW) {
         char payload[128];
         char event[160];
@@ -320,6 +395,7 @@ int handle_place_bid(int socket_fd, const struct message *message,
         int response_result;
         (void)snprintf(payload, sizeof(payload), "OK|%s|%" PRId64,
                        room_id, amount);
+        /* Chỉ bid được chấp nhận mới gia hạn deadline và phát giá mới cho phòng. */
         if (!auction_room_timer_reset(room, now, auction_duration_ms)) {
             logger_event(&server_logger, "ERROR",
                          "[BID] failed to reset auction timer");
