@@ -6,6 +6,10 @@
 #include <stdio.h>
 #include <string.h>
 
+/**
+ * @function test_deadline_and_one_time_expiry: Kiểm tra deadline, hết hạn đúng một lần và khóa bid sau đó.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_deadline_and_one_time_expiry(void)
 {
     struct auction_state state;
@@ -40,6 +44,10 @@ static void test_deadline_and_one_time_expiry(void)
            AUCTION_BID_NOT_ACTIVE);
 }
 
+/**
+ * @function test_each_valid_bid_resets_deadline_and_warnings: Kiểm tra bid hợp lệ gia hạn timer và bật lại cảnh báo.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_each_valid_bid_resets_deadline_and_warnings(void)
 {
     struct auction_state state;
@@ -67,6 +75,10 @@ static void test_each_valid_bid_resets_deadline_and_warnings(void)
     assert(strcmp(room->highest_bidder_id, "P002") == 0);
 }
 
+/**
+ * @function test_rooms_without_bids_do_not_start_or_expire: Kiểm tra phòng chưa có bid không tự chạy timer.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_rooms_without_bids_do_not_start_or_expire(void)
 {
     struct auction_state state;
@@ -87,6 +99,10 @@ static void test_rooms_without_bids_do_not_start_or_expire(void)
     assert(second->auction_status == AUCTION_WAITING);
 }
 
+/**
+ * @function test_invalid_duration_and_overflow: Kiểm tra thời lượng ngoài miền và phép cộng deadline tràn.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_invalid_duration_and_overflow(void)
 {
     struct auction_state state;
@@ -112,6 +128,10 @@ static void test_invalid_duration_and_overflow(void)
     assert(!auction_room_timer_reset(room, UINT64_MAX - 999U, 1000U));
 }
 
+/**
+ * @function main: Chạy các kiểm tra timer đơn vị.
+ * @return: 0 khi các kiểm tra hoàn tất; assertion dừng tiến trình nếu phát hiện sai lệch.
+ */
 int main(void)
 {
     test_deadline_and_one_time_expiry();

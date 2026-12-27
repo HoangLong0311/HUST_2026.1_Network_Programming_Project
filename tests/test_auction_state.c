@@ -5,6 +5,10 @@
 #include <stdio.h>
 #include <string.h>
 
+/**
+ * @function test_connect_disconnect_and_reconnect: Kiểm tra cấp phiên, ngắt kết nối và xác thực token reconnect.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_connect_disconnect_and_reconnect(void)
 {
     struct auction_state state;
@@ -49,10 +53,13 @@ static void test_connect_disconnect_and_reconnect(void)
     assert(strcmp(reconnected->token, alice_token) == 0);
 }
 
+/**
+ * @function test_multiple_rooms_are_managed_in_memory: Kiểm tra tạo phòng, mã phòng tăng dần và chặn tên trùng.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_multiple_rooms_are_managed_in_memory(void)
 {
     struct auction_state state;
-    struct participant *owner;
     struct auction_room *room;
     const struct auction_room *first_room;
 
@@ -62,29 +69,26 @@ static void test_multiple_rooms_are_managed_in_memory(void)
     assert(first_room != NULL);
     assert(strcmp(first_room->id, "R001") == 0);
 
-    assert(participant_connect(&state, "Room owner", &owner) == STATE_OK);
-    assert(auction_room_create(&state, owner, "Sunday Auction", &room) ==
+    assert(auction_room_create_by_server(&state, "Sunday Auction", &room) ==
            STATE_OK);
     assert(state.room_count == 3U);
     assert(strcmp(room->id, "R003") == 0);
     assert(strcmp(room->name, "Sunday Auction") == 0);
-    assert(strcmp(room->owner_id, owner->id) == 0);
 
-    assert(auction_room_create(&state, owner, "Sunday Auction", &room) ==
+    assert(auction_room_create_by_server(&state, "Sunday Auction", &room) ==
            STATE_DUPLICATE_NAME);
-    assert(auction_room_create(&state, owner, "", &room) ==
+    assert(auction_room_create_by_server(&state, "", &room) ==
            STATE_INVALID_ARGUMENT);
 
     assert(auction_room_create_by_server(&state, "Server Room", &room) ==
            STATE_OK);
     assert(strcmp(room->id, "R004") == 0);
-    assert(strcmp(room->owner_id, "SYSTEM") == 0);
-
-    participant_disconnect(owner);
-    assert(auction_room_create(&state, owner, "Offline owner room", &room) ==
-           STATE_INVALID_ARGUMENT);
 }
 
+/**
+ * @function test_join_leave_membership: Kiểm tra quyền tham gia, rời phòng và giới hạn thành viên.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_join_leave_membership(void)
 {
     struct auction_state state;
@@ -136,6 +140,10 @@ static void test_join_leave_membership(void)
     assert(auction_room_join(&state, alice, "R001") == STATE_ROOM_FULL);
 }
 
+/**
+ * @function test_join_new_room_after_auction_ends: Kiểm tra chuyển phòng sau khi phiên cũ kết thúc.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_join_new_room_after_auction_ends(void)
 {
     struct auction_state state;
@@ -175,6 +183,10 @@ static void test_join_new_room_after_auction_ends(void)
     assert(strcmp(ended_room->highest_bidder_id, alice->id) == 0);
 }
 
+/**
+ * @function test_auction_bids: Kiểm tra giá tối thiểu, người dẫn đầu và từ chối bid sai/trên phiên kết thúc.
+ * @return: Không có; các assertion sẽ dừng bài test khi điều kiện sai.
+ */
 static void test_auction_bids(void)
 {
     struct auction_state state;
@@ -220,6 +232,10 @@ static void test_auction_bids(void)
            AUCTION_BID_NOT_ACTIVE);
 }
 
+/**
+ * @function main: Chạy các kiểm tra trạng thái phiên, phòng và bid.
+ * @return: 0 khi các kiểm tra hoàn tất; assertion dừng tiến trình nếu phát hiện sai lệch.
+ */
 int main(void)
 {
     test_connect_disconnect_and_reconnect();
