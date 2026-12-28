@@ -1,17 +1,6 @@
-# Online Auction - G3 đến G8
+# Online Auction
 
-Đây là chương trình TCP socket bằng C trên Linux, biên dịch bằng GCC. Bản
-hiện tại mở rộng Protocol V1 với:
-
-- **G3:** participant, `CONNECT`, session token và `RECONNECT`.
-- **G4:** danh sách phòng đấu giá trong bộ nhớ; phòng được tạo bởi server.
-- **G5:** JOIN_ROOM, LEAVE_ROOM, membership hai chiều và room state.
-- **G6:** PLACE_BID, BID_RESULT, BID_UPDATE và bid history trong RAM.
-- **G7:** timer phiên đấu giá, cảnh báo thời gian và kết quả.
-- **G8:** kiểm thử framing TCP, timer, luồng đấu giá và xử lý lỗi.
-
-Server dùng `poll()` để phục vụ nhiều client trong một tiến trình; request và
-timer được xử lý tuần tự trong event loop. Dữ liệu chưa được lưu lâu dài.
+Đây là chương trình TCP socket bằng C trên Linux, biên dịch bằng GCC. Server dùng `poll()` để phục vụ nhiều client trong một tiến trình; request và timer được xử lý tuần tự trong event loop. Dữ liệu chưa được lưu lâu dài.
 
 ## Cấu trúc mã nguồn
 
