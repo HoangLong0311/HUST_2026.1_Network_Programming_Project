@@ -36,7 +36,7 @@
 /** Thời lượng timer lớn nhất, tính bằng mili giây. */
 #define AUCTION_MAX_DURATION_MS UINT64_C(3600000)
 /** Thời lượng mặc định cho mỗi lượt sau bid hợp lệ, tính bằng mili giây. */
-#define AUCTION_DEFAULT_DURATION_MS UINT64_C(35000)
+#define AUCTION_DEFAULT_DURATION_MS UINT64_C(45000) // 45s
 
 /** Dung lượng participant ID tính cả byte NUL. */
 #define PARTICIPANT_ID_CAPACITY 8U

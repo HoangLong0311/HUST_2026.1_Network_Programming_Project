@@ -97,7 +97,7 @@ static void print_server_room_list(const struct auction_state *state)
 
     printf("\n** DANH SACH VAT PHAM **\n");
     printf("  %-12s  %-30s  %-12s  %-8s\n",
-           "MA VAT PHAM", "TEN VAT PHAM", "TRANG THAI", "THANH VIEN");
+           "MA PHONG", "TEN VAT PHAM", "TRANG THAI", "THANH VIEN");
     for (index = 0; index < state->room_count; index++) {
         const struct auction_room *room = &state->rooms[index];
 

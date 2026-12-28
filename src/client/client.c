@@ -385,11 +385,11 @@ int main(int argc, char *argv[])
         } else if (strcmp(command, "2") == 0) {
             char room_id[ROOM_ID_CAPACITY];
 
-            printf("\nNhap ma vat pham muon dau gia: ");
+            printf("\nNhap ma phong muon dau gia: ");
             fflush(stdout);
             if (read_live_line(socket_fd, room_id, sizeof(room_id)) <= 0) break;
             if (!is_safe_text(room_id, ROOM_ID_CAPACITY, 0)) {
-            printf("Ma vat pham khong hop le.\n");
+            printf("Ma phong khong hop le.\n");
                 continue;
             }
             printf("Dang vao phien dau gia vat pham %s...\n", room_id);
@@ -446,7 +446,7 @@ int main(int argc, char *argv[])
         } else if (strcmp(command, "4") == 0) {
             char room_id[ROOM_ID_CAPACITY];
 
-            printf("Nhap ma vat pham: ");
+            printf("Nhap ma phong: ");
             fflush(stdout);
             if (read_live_line(socket_fd, room_id, sizeof(room_id)) <= 0) {
                 continue;
