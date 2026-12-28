@@ -92,7 +92,7 @@ static void print_room_list(char *payload)
     char *line = payload;
 
     printf("\n** DANH SACH VAT PHAM **\n");
-    printf("  %-12s  %-30s\n", "MA VAT PHAM", "TEN VAT PHAM");
+    printf("  %-12s  %-30s\n", "MA PHONG", "TEN VAT PHAM");
     /* Mỗi dòng payload đại diện một vật phẩm; cắt newline và delimiter tại chỗ. */
     while (*line != '\0') {
         char *line_end = strchr(line, '\n');
@@ -183,7 +183,7 @@ void client_print_payload(const struct message *message)
     }
     if (message->header.type == MSG_AUCTION_STATE && count == 9U) {
         printf("\n** THONG TIN DAU GIA **\n");
-        printf("Vat pham: %s\nMa vat pham: %s\nMa phien: %s\n\n",
+        printf("Vat pham: %s\nMa phong: %s\nMa phien: %s\n\n",
                current_item_name[0] == '\0' ? "chua ro ten" : current_item_name,
                fields[0], fields[1]);
         printf("Trang thai: %s\n\n", fields[2]);
